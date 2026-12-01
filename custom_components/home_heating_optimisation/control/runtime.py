@@ -88,7 +88,11 @@ class Controls:
         first noticed.
         """
         reason = self.system_mode.check(now)
-        for kind, mode, at in self.system_mode.take_changes():
+        changes = self.system_mode.take_changes()
+        if changes and self.settings.ready:
+            self.settings.set("system_mode", self.system_mode.snapshot())
+            self.hass.async_create_task(self._save_settings(), "hho save system mode")
+        for kind, mode, at in changes:
             self.journal_event(
                 "mode_change",
                 "system",
@@ -101,6 +105,12 @@ class Controls:
                 origin="source",
             )
         return reason
+
+    async def _save_settings(self):
+        try:
+            await self.settings.async_save()
+        except Exception:  # noqa: BLE001 - the store fails closed; logged, never raised here
+            _LOGGER.warning("Could not save the Evohome away/off status", exc_info=True)
 
     def registry_id(self, scope, key, domain="sensor"):
         registry = er.async_get(self.hass)
@@ -145,6 +155,7 @@ class Controls:
         if self.config.get("schema") != 1:
             raise ValueError("Unsupported control import")
         await self.settings.async_load()
+        self.system_mode.restore(self.settings.get("system_mode"))
         hub_store = await self.store("hub", self.config.get("hub_seed"))
         self.hub = OTHubData(store=hub_store)
         self.hub.load()
@@ -428,10 +439,12 @@ class Controls:
                     found.append(entity.entity_id)
         return found
 
-    def dhw_guard_reason(self, entity, restore=False):
+    def dhw_guard_reason(self, entity, restore=False, release=False):
         """Separate DHW gate; never routed through the boiler-flow or room checks.
 
-        Restoring an owned temporary target only needs the integration running.
+        Restoring an owned temporary target only needs the integration running. ``release``
+        (handing an override of ours back to the schedule) is allowed while the Evohome
+        controller is in away or off; raising or stopping anything is not.
         """
         if self.closed:
             return "control shutdown in progress"
@@ -448,7 +461,7 @@ class Controls:
         if self.dhw_automation_conflicts(entity):
             return "an enabled automation or script may change the DHW target"
         # A raised target is put back (restore above); nothing new is raised meanwhile.
-        return self.passive_reason()
+        return None if release else self.passive_reason()
 
     def dhw_automation_conflicts(self, entity):
         """Loaded automations/scripts whose actions may change the water heater's target."""

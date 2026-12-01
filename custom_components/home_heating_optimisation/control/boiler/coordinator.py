@@ -1582,10 +1582,16 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
     async def _cycle(self) -> BFCCoordinatorData:
         now = dt_util.utcnow()
         cfg = self._config
+        was_passive = self._passive_reason is not None
         try:
             self._passive_reason = self._passive_hint() or None
         except Exception:  # noqa: BLE001 - the controller check must never break the cycle
             self._passive_reason = None
+        if (self._passive_reason is not None) != was_passive:
+            # As for a change of the mode select: no trim, timer or filter carries over from
+            # before a stand-down, which may have lasted a fortnight.
+            self._auto_control = ControlState()
+            self._shadow_control = ControlState()
         override = self._active_override
         control = self._control
         d = BFCCoordinatorData(

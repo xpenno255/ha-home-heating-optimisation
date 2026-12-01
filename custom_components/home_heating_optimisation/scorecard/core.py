@@ -397,9 +397,9 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
         "spread_rooms": _ratio(
             day.get("spread_room_minutes", 0.0), day.get("spread_minutes", 0.0), 1
         ),
-        # Hours the away setback was lowering targets, and how much on average while it was.
         # Hours the Evohome controller was in away or off and the integration stood down.
         "passive_hours": round(day.get("passive_minutes", 0.0) / 60, 1),
+        # Hours the away setback was lowering targets, and how much on average while it was.
         "away_hours": round(day.get("away_minutes", 0.0) / 60, 1),
         "away_setback_k": _ratio(day.get("away_k_minutes", 0.0), day.get("away_minutes", 0.0), 2),
         "globe": globe or None,

@@ -11,12 +11,14 @@ for ``RESUME_AFTER``: the holiday automation resets the mode to Auto for a minut
 sets Away, and that flicker must not start a burst of writes.
 
 An unreadable controller (unavailable, unknown, missing) says nothing: the status stays as
-it was, so a restart or a radio drop-out neither starts nor ends a passive spell.
+it was, so a radio drop-out neither starts nor ends a passive spell. The status is saved
+(``snapshot``/``restore``), so a restart does not end one either: after a restart on holiday
+the controller may not report its mode for a while, and nothing is written meanwhile.
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.util import dt as dt_util
 
@@ -78,9 +80,30 @@ class SystemModeGate:
         if not self.passive:
             return None
         label = PASSIVE_MODES.get(self.mode)
-        if label is None:  # left away/off and waiting out the resume delay
+        if label is None:  # left away/off (or unknown since a restart): waiting to resume
             return "Evohome controller left away/off; resuming shortly"
         return f"Evohome controller is in {label} mode"
+
+    def snapshot(self) -> dict:
+        """What survives a restart: whether passive, since when, and the mode last read."""
+        return {
+            "passive": self.passive,
+            "since": self.since.isoformat() if self.since else None,
+            "mode": self.mode,
+        }
+
+    def restore(self, data) -> None:
+        """Take up a saved status. A resume that was being waited out starts again."""
+        if not isinstance(data, dict) or not data.get("passive"):
+            return
+        self.passive = True
+        mode = data.get("mode")
+        self.mode = mode if isinstance(mode, str) else None
+        try:
+            since = datetime.fromisoformat(data["since"]) if data.get("since") else None
+        except TypeError, ValueError:
+            since = None
+        self.since = since if since is not None and since.tzinfo is not None else None
 
     def take_changes(self):
         """Status changes since the last call, for the journal."""

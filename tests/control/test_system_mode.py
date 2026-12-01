@@ -254,3 +254,100 @@ def test_scorecard_counts_the_minutes_stood_down():
     add_passive(day, 1.0, True)
     add_passive(day, 2.5, True)
     assert day["passive_minutes"] == 3.5
+
+
+def test_gate_status_survives_a_restart_and_ignores_bad_data(hass):
+    gate = SystemModeGate(hass)
+    set_mode(hass, "away")
+    gate.check(NOW)
+    saved = gate.snapshot()
+    assert saved == {"passive": True, "since": NOW.isoformat(), "mode": "away"}
+
+    hass.states.async_set(ENTITY_EVOHOME_CONTROLLER, "unavailable")
+    again = SystemModeGate(hass)
+    again.restore(saved)
+    # not yet heard from after the restart: still stood down, and no second journal entry
+    assert again.check(NOW + timedelta(hours=1)) == "Evohome controller is in away mode"
+    assert again.take_changes() == []
+    set_mode(hass, "auto")
+    later = NOW + timedelta(hours=2)
+    assert again.check(later)
+    assert again.check(later + RESUME_AFTER) is None
+
+    for bad in (None, [], {"passive": False}, {"passive": True, "since": "nonsense"}):
+        fresh = SystemModeGate(hass)
+        fresh.restore(bad)
+        assert fresh.passive == bool(isinstance(bad, dict) and bad.get("passive"))
+        assert fresh.since is None
+
+
+async def test_a_restart_on_holiday_stays_stood_down_until_the_controller_says_auto(
+    hass,
+    controlled,  # noqa: F811
+    freezer,
+):
+    heating, controls, calls = await ready(hass, controlled, freezer, "active")
+    set_mode(hass, "away")
+    assert controls.passive_reason()
+    await hass.async_block_till_done()  # the status is saved
+    heating.analytics = None
+
+    entry = heating.entry if hasattr(heating, "entry") else None
+    entry = entry or hass.config_entries.async_entries("home_heating_optimisation")[0]
+    hass.states.async_set(ENTITY_EVOHOME_CONTROLLER, "unavailable")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    restored = entry.runtime_data.controls
+    assert restored.passive_reason() == "Evohome controller is in away mode"
+    assert restored.guard_reason("boiler") == "Evohome controller is in away mode"
+
+    set_mode(hass, "auto")
+    assert restored.passive_reason()  # waits out the resume delay
+    freezer.tick(RESUME_AFTER)
+    assert restored.passive_reason() is None
+    await hass.async_block_till_done()
+    assert restored.settings.get("system_mode")["passive"] is False
+    entry.runtime_data.analytics = None
+
+
+async def test_the_boiler_starts_afresh_and_writes_again_after_a_stand_down(
+    hass,
+    controlled,  # noqa: F811
+    freezer,
+):
+    heating, controls, calls = await ready(hass, controlled, freezer, "shadow")
+    await controls.set_mode("boiler", "auto")
+    boiler = controls.boiler
+    set_mode(hass, "auto")
+    hass.states.async_set("sensor.study_demand", 60)
+    await refresh(hass, controls)
+    before = boiler._auto_control
+
+    set_mode(hass, "heat_off")
+    await refresh(hass, controls)
+    assert boiler._auto_control is not before  # nothing carries over into the stand-down
+    during = boiler._auto_control
+    calls.clear()
+
+    set_mode(hass, "auto")
+    await refresh(hass, controls)  # the resume delay runs from when it is first seen
+    assert boiler.data.passive_reason
+    freezer.tick(RESUME_AFTER)
+    hass.states.async_set("sensor.outdoor", -2, {"unit_of_measurement": "°C"})
+    await refresh(hass, controls)
+    assert boiler.data.passive_reason is None
+    assert boiler._auto_control is not during  # nor out of it
+    assert [c for c in calls if c[0] == "number" and c[1]["entity_id"] == "number.flow_setpoint"]
+    heating.analytics = None
+
+
+async def test_hot_water_cutoff_may_hand_back_while_stood_down(
+    hass,
+    controlled,  # noqa: F811
+    freezer,
+):
+    heating, controls, calls = await ready(hass, controlled, freezer, "shadow")
+    set_mode(hass, "away")
+    assert controls.dhw_guard_reason("water_heater.hw")
+    assert controls.dhw_guard_reason("water_heater.hw", release=True) is None
+    heating.analytics = None
