@@ -25,6 +25,7 @@ from .comfort.coordinator import OTCoordinator
 from .comfort.hub import OTHubData
 from .spread import CALLING_DEMAND, Spread, SpreadInputs, SpreadRoom
 from .store import ControlStore
+from .system_mode import SystemModeGate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,6 +78,29 @@ class Controls:
         self.settings = ControlStore(hass, entry.entry_id + ".settings")
         self.status = "not_imported"
         self.entities = {}
+        self.system_mode = SystemModeGate(hass)
+
+    def passive_reason(self, now=None):
+        """Why the integration must stand down (the Evohome controller is away or off), or None.
+
+        The one answer every part asks: the room policy, the boiler, the pre-heat planner,
+        hot water and the scorecard. A change of status is journalled once, wherever it is
+        first noticed.
+        """
+        reason = self.system_mode.check(now)
+        for kind, mode, at in self.system_mode.take_changes():
+            self.journal_event(
+                "mode_change",
+                "system",
+                {
+                    "from": "normal" if kind == "passive" else "passive",
+                    "to": "passive" if kind == "passive" else "normal",
+                    "system_mode": mode,
+                    "outcome": "applied",
+                },
+                origin="source",
+            )
+        return reason
 
     def registry_id(self, scope, key, domain="sensor"):
         registry = er.async_get(self.hass)
@@ -167,6 +191,7 @@ class Controls:
             preheat_config=lambda: preheat_config(self.heating.config),
             preheat_rooms=self.preheat_rooms,
             flow_floor=self.spread_flow_floor,
+            passive_hint=self.passive_reason,
         )
         # Do not act while configuration and all entities are still restoring.
         self.boiler.override = "shadow"
@@ -187,6 +212,7 @@ class Controls:
                 overdrive_settings=lambda: warmup_config(self.heating.config),
                 away_setback=self.away_setback,
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
+                passive_hint=self.passive_reason,
             )
             c.mode = "shadow"
             c.journal_room_id = room_id
@@ -321,7 +347,13 @@ class Controls:
             if e.disabled_by is None or e.state not in (ConfigEntryState.NOT_LOADED,)
         ]
 
-    def guard_reason(self, scope):
+    def guard_reason(self, scope, *, passive=True):
+        """Why this actuator may not be written (or a mode activated), or None.
+
+        ``passive`` adds the Evohome away/off stand-down. The actuators' own write gate and a
+        mode change leave it out: the room policy and the boiler handle it themselves, so
+        that a held override can still be released and a held setting restored.
+        """
         if not self.ready or self.closed:
             return "control setup or shutdown in progress"
         if not self.settings.ready or any(not s.ready for s in self.stores):
@@ -332,6 +364,8 @@ class Controls:
             return "legacy controllers are still enabled"
         if self.automation_conflicts(scope):
             return "an enabled automation or running script may write this actuator"
+        if passive and (reason := self.passive_reason()):
+            return reason
         if scope != "boiler":
             c = self.rooms[scope]
             if c.geometry is None:
@@ -413,7 +447,8 @@ class Controls:
             return "legacy controllers are still enabled"
         if self.dhw_automation_conflicts(entity):
             return "an enabled automation or script may change the DHW target"
-        return None
+        # A raised target is put back (restore above); nothing new is raised meanwhile.
+        return self.passive_reason()
 
     def dhw_automation_conflicts(self, entity):
         """Loaded automations/scripts whose actions may change the water heater's target."""
@@ -496,7 +531,7 @@ class Controls:
         )
 
     def can_write(self, scope):
-        return self.guard_reason(scope) is None
+        return self.guard_reason(scope, passive=False) is None
 
     async def start(self):
         if not self.config:
@@ -554,7 +589,7 @@ class Controls:
             allowed = ("shadow", "auto", "hold") if scope == "boiler" else ("shadow", "active")
             if scope != "boiler" and scope not in self.rooms or mode not in allowed:
                 raise ServiceValidationError("Unknown controller or mode")
-            if mode in ("active", "auto") and (reason := self.guard_reason(scope)):
+            if mode in ("active", "auto") and (reason := self.guard_reason(scope, passive=False)):
                 raise ServiceValidationError(reason)
             modes = dict(self.settings.get("modes", {}))
             modes[scope] = mode
@@ -617,6 +652,7 @@ class Controls:
             "optimum": self.optimum_report(),
             "warmup_boost": self.warmup_boost_report(),
             "away": self.away.report() if self.away else None,
+            "system_mode": self.system_mode.report(),
             "spread": self.spread_report(),
         }
 

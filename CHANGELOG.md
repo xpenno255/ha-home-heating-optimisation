@@ -2,6 +2,15 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.36.0 - the integration stands down while the Evohome controller is in away or off
+
+- **The controller's system mode is the switch.** While `climate.controller` reports `away` or `heat_off` (set by the app, the controller or an automation such as the holiday one), nothing here writes to the heating: the rooms, the boiler flow setpoint, the warm-up boost and catch-up, the pre-heat planner, the heat-spreading lift and the hot water schedule all stand down, and Evohome runs on its own defaults. Set it back to Auto and everything resumes. No new setting: change the mode on the controller.
+- **Going passive is immediate, resuming waits 5 minutes.** The holiday automation resets the mode to Auto for a minute before it sets Away; that flicker must not start a burst of writes. A controller that cannot be read (unavailable, unknown) changes nothing, so a restart or a radio drop-out neither starts nor ends a stand-down.
+- **What each part does.** A room goes to state `off` with the reason "Evohome controller is in away mode", releases an override of its own once (a zone's away setpoint is not taken for somebody turning the dial), and is outside its window for the overdrive, warm-up and catch-up. The boiler runs as in shadow whatever its mode select says (the select itself is not changed); a lowered minimum burn period is still put back. A pre-heat that had begun is marked interrupted and teaches nothing; no new one is planned. Hot water raises nothing new, but a raised target is still restored. Trials refuse to start and stop themselves.
+- **Seen where you look.** The rooms card shows "Paused · Evohome away" (or off) along the top, the control overview carries `paused`, the control report a `system_mode` block, the daily scorecard `passive_hours`, and each change is journalled as a `mode_change` event for scope `system`.
+- **Not handled yet:** eco, day off and custom. They leave the integration running as before.
+- Not touched: the existing `input_boolean.holiday_mode` still makes the room policy hands-off as it did, and its automations still set and reset Away.
+
 ## 0.35.0 - a room can be pushed harder when it is under target, and a warm-up's start can be set by hand
 
 - **A room's own overdrive strength.** Each room has a new number, "control overdrive strength" (0 to 3; 0 uses the house-wide strength in the warm-up settings). When set, it replaces the house-wide strength for the push **while the room is under its target only**: the easing-off above target is unchanged, and so is the limit. The hold is still fed by the house-wide push, so a stronger push does not also fill the hold faster. With 2.0 a room 0.3 K short is told 1.0 K more than its target instead of 0.5 K.

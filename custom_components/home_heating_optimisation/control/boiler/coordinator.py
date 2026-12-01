@@ -77,6 +77,7 @@ from .const import (
     DEFAULT_RETURN_CEILING,
     DOMAIN,
     OVERRIDE_AUTO,
+    OVERRIDE_SHADOW,
     ROOM_DESIGN_TEMP,
     UPDATE_INTERVAL_SECONDS,
 )
@@ -190,6 +191,9 @@ class BFCCoordinatorData:
     action: str = Action.NONE.value
     enabled: bool = True
     override: str = DEFAULT_OVERRIDE
+    # Why the boiler is stood down (the Evohome controller is in away or off), or None. The
+    # boiler then runs as in shadow whatever ``override`` says.
+    passive_reason: str | None = None
     last_run: datetime | None = None
     last_write: datetime | None = None
     last_written_setpoint: float | None = None
@@ -314,6 +318,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         flow_floor=None,
         dhw_boiler_config=None,
         dhw_elevated=None,
+        passive_hint=None,
     ) -> None:
         self._cycle_lock = asyncio.Lock()
         self._target_pending = target_pending or (lambda: False)
@@ -379,6 +384,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         )
         self._state_reader = state_reader or hass.states.get
         self._write_guard = write_guard or (lambda: False)
+        # ``() -> str | None``: why the integration must stand down (see Controls.passive_reason).
+        self._passive_hint = passive_hint or (lambda: None)
+        self._passive_reason: str | None = None
         self._enabled = bool(store.get("enabled", True))
         self._override = str(
             store.get("mode_override", self._config.get("mode_override", DEFAULT_OVERRIDE))
@@ -474,10 +482,15 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         return self._state_reader(entity_id) if entity_id else None
 
     @property
+    def _active_override(self) -> str:
+        """The mode the boiler runs in: shadow while the Evohome controller is away or off."""
+        return OVERRIDE_SHADOW if self._passive_reason else self._override
+
+    @property
     def _control(self) -> ControlState:
         return (
             self._auto_control
-            if self._enabled and self._override == OVERRIDE_AUTO
+            if self._enabled and self._active_override == OVERRIDE_AUTO
             else self._shadow_control
         )
 
@@ -669,7 +682,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                 self._ac_expected is None
                 and not waiting
                 and self._enabled
-                and self._override == OVERRIDE_AUTO
+                and self._active_override == OVERRIDE_AUTO
                 and current is not None
                 and abs(current - target) > 0.01
             ):
@@ -1569,8 +1582,18 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
     async def _cycle(self) -> BFCCoordinatorData:
         now = dt_util.utcnow()
         cfg = self._config
+        try:
+            self._passive_reason = self._passive_hint() or None
+        except Exception:  # noqa: BLE001 - the controller check must never break the cycle
+            self._passive_reason = None
+        override = self._active_override
         control = self._control
-        d = BFCCoordinatorData(enabled=self._enabled, override=self._override, last_run=now)
+        d = BFCCoordinatorData(
+            enabled=self._enabled,
+            override=self._override,
+            passive_reason=self._passive_reason,
+            last_run=now,
+        )
         disabled = d.disabled_features
         freshness = self._opt(CONF_INPUT_FRESHNESS_MINUTES, DEFAULT_INPUT_FRESHNESS_MINUTES)
         outdoor_freshness = self._opt(
@@ -1757,7 +1780,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         physical_mode = decide_mode(
             ModeInputs(True, bool(d.heat_demand and d.heat_demand > 0), d.dhw_active, False)
         )
-        operating = self._enabled and self._override != "hold" and not manual
+        operating = self._enabled and override != "hold" and not manual
         heating_active = operating and physical_mode is Mode.HEATING
         if heating_active:
             control.heating_since = control.heating_since or now
@@ -1913,7 +1936,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                 },
                 origin="source",
             )
-        if self._enabled and self._override == OVERRIDE_AUTO:
+        if self._enabled and override == OVERRIDE_AUTO:
             if d.dhw_issue_raised:
                 ir.async_create_issue(
                     self.hass,
@@ -1929,8 +1952,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
         was_dhw = control.previous_mode in (Mode.DHW, Mode.DHW_AND_HEATING)
         transition = was_dhw != d.dhw_active
-        policy_memory = control.virtual_memory if self._override != OVERRIDE_AUTO else memory
-        if self._override != OVERRIDE_AUTO and policy_memory.last_written_setpoint is None:
+        policy_memory = control.virtual_memory if override != OVERRIDE_AUTO else memory
+        if override != OVERRIDE_AUTO and policy_memory.last_written_setpoint is None:
             policy_memory = memory
         bounded_old = None
         if constraints is not None and policy_memory.last_written_setpoint is not None:
@@ -1956,7 +1979,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         decision = decide_write(
             mode,
             target,
-            Override(self._override),
+            Override(override),
             policy_memory,
             now,
             exempt_hysteresis=transition
@@ -1979,20 +2002,20 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                     "action": d.action,
                     "reason": d.reason,
                     "target": d.would_write,
-                    "override": self._override,
+                    "override": override,
                     "bounds": list(constraints[:2]) if constraints else None,
                     "curve": d.curve,
                     "outdoor_temp": d.outdoor_temp,
                     "heat_demand": d.heat_demand,
                     "dhw_active": d.dhw_active,
                     "outcome": "shadow"
-                    if self._override != OVERRIDE_AUTO
+                    if override != OVERRIDE_AUTO
                     else "command_requested"
                     if d.action != Action.NONE.value
                     else "no_action",
                 },
             )
-        if self._override == "shadow" and operating and decision.would_write is not None:
+        if override == "shadow" and operating and decision.would_write is not None:
             control.virtual_memory = replace(
                 policy_memory,
                 last_written_setpoint=decision.would_write,
@@ -2038,9 +2061,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                 },
                 origin="source",
             )
-        if wrote_ok or (
-            self._override == "shadow" and operating and decision.would_write is not None
-        ):
+        if wrote_ok or (override == "shadow" and operating and decision.would_write is not None):
             control.previous_mode = physical_mode
         self._prev_mode, self._last_max_flow = mode, d.max_flow
         await self._dhw_anticycle(d, now)

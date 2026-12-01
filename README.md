@@ -136,6 +136,16 @@ demand readings; a missing fallback demand attribute reduces availability. Unsel
 system sources are excluded. Their individual sensors remain unknown with quality
 `not_configured`.
 
+## Evohome away and off
+
+The Evohome controller's system mode decides whether the integration acts. While it is
+`away` or `off` (`heat_off`) every part that writes to the heating stands down and Evohome
+uses its own away or off behaviour: set it from the app, the controller or an automation
+(the holiday automation sets Away). Back in Auto, control resumes after five minutes.
+A controller that cannot be read changes nothing. Eco, day off and custom are not handled.
+The rooms card shows "Paused" while this applies, and the daily scorecard counts the hours
+(`passive_hours`).
+
 ## Rooms card
 
 The integration serves a dashboard card showing every room at once: room temperature against target (with how far off, coloured blue when cold and orange when the heating has overshot; grey when the room is only cooling to a target that was just lowered, or is held over it by heat spreading), the target sent to Evohome and the overdrive or heat-spreading lift in it, valve demand, and any planned or running pre-heat, plus outside, flow, return, burner and the away setback along the top. It loads automatically on every dashboard; add it with:

@@ -353,6 +353,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         overdrive_settings=None,
         away_setback=None,
         spread_hint=None,
+        passive_hint=None,
     ) -> None:
         self._cycle_lock = asyncio.Lock()
         self._entry = entry
@@ -376,6 +377,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._away_setback = away_setback or (lambda _now: (0.0, "off"))
         # (lift K, mode) from the house's heat spreading (see control.spread).
         self._spread_hint = spread_hint or (lambda _now: (None, "off"))
+        # ``() -> str | None``: why the integration must stand down (the Evohome controller
+        # is in away or off), or None. While set the room is left alone, as in holiday mode.
+        self._passive_hint = passive_hint or (lambda: None)
         self._overdrive = self._restored_overdrive(store)
         self._air_fallback_since: datetime | None = None
         # The room sensor's value when first seen after this start, and when that was;
@@ -638,6 +642,14 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if start <= end:
             return start <= cur < end
         return cur >= start or cur < end
+
+    def _passive(self) -> str | None:
+        """Why the room is stood down (the Evohome controller is away or off), or None."""
+        try:
+            return self._passive_hint() or None
+        except Exception:  # noqa: BLE001 - the controller check must never break the room cycle
+            _LOGGER.debug("OT %s: passive check failed", self.room_name, exc_info=True)
+            return None
 
     def _spread_now(self, now, preheating) -> tuple[float | None, str]:
         """This room's lift from heat spreading (None when it has none) and the mode.
@@ -1977,7 +1989,10 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             self._schedule_retry()
 
         d.occupancy_status, d.occupancy_offset = self._occupancy(now_local)
-        d.time_window_active = self._within_time_window(now_local)
+        passive = self._passive()
+        # A stood-down room is outside its window as far as everything that learns from or
+        # pushes the room is concerned: no overdrive, no warm-up, no catch-up.
+        d.time_window_active = self._within_time_window(now_local) and passive is None
         d.away_setback_k, d.away_status = self._away_now(d, now)
 
         # --- environment and model -------------------------------------
@@ -2074,6 +2089,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # --- policy -----------------------------------------------------------
         window_ids = geometry.window_contacts if geometry else []
         preheat_mode, preheat_now = self._preheat_now(now, zone, preheat_goal)
+        if passive:
+            preheat_mode, preheat_now = "off", False
         preheating = preheat_now and preheat_mode == "active"
         preferred = self._config.get("air_temp_sensor") or (
             geometry.preferred_air_temperature_entity if geometry else None
@@ -2094,7 +2111,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         )
         d.overdrive_hold_k = round(self._overdrive.hold, 2)
         d.preheat_push_k = self._preheat_push() if preheating else 0.0
-        d.spread_k, d.spread_mode = self._spread_now(now, preheating)
+        d.spread_k, d.spread_mode = self._spread_now(now, preheating or passive is not None)
         computed = to_zone(d.air_setpoint, d.sensor_offset_k)
         # A lift replaces the overdrive when it is the larger: it never adds to a push.
         spreading = (
@@ -2112,6 +2129,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             room_enabled=self._enabled,
             hub_enabled=hub_data.global_enabled if hub_data else True,
             holiday_mode=self._is_on(ENTITY_HOLIDAY_MODE) is True,
+            passive_reason=passive,
             within_time_window=d.time_window_active,
             shadow_mode=self._mode != MODE_ACTIVE,
             computed_setpoint=computed,

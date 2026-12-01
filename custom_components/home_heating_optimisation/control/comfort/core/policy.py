@@ -119,6 +119,8 @@ class PolicyInputs:
     # aiming low, so the room has to sag further before the push arrives.
     room_wants_heat: bool = False
     params: PolicyParams = field(default_factory=PolicyParams)
+    # Why the integration is stood down (the Evohome controller is in away or off), or None.
+    passive_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,11 +340,17 @@ def decide(inp: PolicyInputs) -> Decision:
     p = inp.params
 
     # 1. Off / holiday / outside window: hands off, releasing anything we hold.
-    if not inp.room_enabled or not inp.hub_enabled or inp.holiday_mode:
+    if not inp.room_enabled or not inp.hub_enabled or inp.holiday_mode or inp.passive_reason:
         why = (
             "room disabled"
             if not inp.room_enabled
-            else ("hub disabled" if not inp.hub_enabled else "holiday mode")
+            else (
+                "hub disabled"
+                if not inp.hub_enabled
+                else "holiday mode"
+                if inp.holiday_mode
+                else inp.passive_reason
+            )
         )
         return _release_or_none(State.OFF, why, inp)
     # A due pre-heat runs before the operating window opens: that is its whole point
