@@ -124,12 +124,22 @@ def away_view(controls):
     return {"away_status": away.status, "away_setback": _round(away.setback_k)}
 
 
+def paused_view(controls):
+    """Why the integration is stood down (the Evohome controller is away or off), or nothing."""
+    try:
+        reason = controls.passive_reason()
+    except Exception:  # noqa: BLE001 - the overview must never break on the controller check
+        return {}
+    return {"paused": reason} if reason else {}
+
+
 def house_view(controls):
     b = controls.boiler.data if controls.boiler else None
     if b is None:
-        return away_view(controls)
+        return {**away_view(controls), **paused_view(controls)}
     return {
         **away_view(controls),
+        **paused_view(controls),
         "outdoor": _round(b.outdoor_temp),
         "flow": _round(b.current_flow),
         "flow_target": _round(b.flow_setpoint),

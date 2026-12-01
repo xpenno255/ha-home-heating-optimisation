@@ -193,7 +193,8 @@ class DhwCutoff:
             self._block("control unavailable")
             return False
         async with controls.lock:
-            if reason := controls.dhw_guard_reason(entity):
+            release = request.get("mode") == "follow_schedule"
+            if reason := controls.dhw_guard_reason(entity, release=release):
                 self._block(reason)
                 return False
             self.last_block = None

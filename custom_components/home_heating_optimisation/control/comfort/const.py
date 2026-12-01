@@ -84,6 +84,8 @@ DEFAULT_ZONE_SETPOINT_MAX = 35.0
 # Hardcoded global entities
 ENTITY_AT_HOME_MODE = "input_boolean.at_home_mode"
 ENTITY_HOLIDAY_MODE = "input_boolean.holiday_mode"
+# The Evohome controller (ramses_cc): its system mode says whether the heating is away or off.
+ENTITY_EVOHOME_CONTROLLER = "climate.controller"
 
 # Defaults
 DEFAULT_CORRECTION_GAIN = 0.6

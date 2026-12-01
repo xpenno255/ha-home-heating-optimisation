@@ -173,6 +173,12 @@ def add_spread(day: dict, minutes: float, engaged, lifted_rooms) -> None:
     day["spread_room_minutes"] = day.get("spread_room_minutes", 0.0) + minutes * lifted_rooms
 
 
+def add_passive(day: dict, minutes: float, passive: bool) -> None:
+    """Count ``minutes`` with the integration stood down (the Evohome controller away or off)."""
+    if passive and minutes > 0:
+        day["passive_minutes"] = day.get("passive_minutes", 0.0) + minutes
+
+
 def add_away(day: dict, minutes: float, setback_k) -> None:
     """Count ``minutes`` with the away setback lowering targets by ``setback_k``."""
     setback_k = _num(setback_k)
@@ -391,6 +397,8 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
         "spread_rooms": _ratio(
             day.get("spread_room_minutes", 0.0), day.get("spread_minutes", 0.0), 1
         ),
+        # Hours the Evohome controller was in away or off and the integration stood down.
+        "passive_hours": round(day.get("passive_minutes", 0.0) / 60, 1),
         # Hours the away setback was lowering targets, and how much on average while it was.
         "away_hours": round(day.get("away_minutes", 0.0) / 60, 1),
         "away_setback_k": _ratio(day.get("away_k_minutes", 0.0), day.get("away_minutes", 0.0), 2),

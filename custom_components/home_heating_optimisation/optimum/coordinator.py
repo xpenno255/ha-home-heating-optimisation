@@ -500,9 +500,13 @@ class Optimum:
         view = {"start": None, "stop": None}
         self.latest[room_id] = view
         changed |= self._retire_plan(now, room_id, temp)
+        passive = self._passive()
+        if passive:
+            changed |= self._stand_down(room_id)
         switch = self._next_switch(c, now)
         view["warmup"] = self._next_warmup(c, now, switch)
-        if fit is not None and temp is not None and switch is not None:
+        # No new plan while the Evohome controller is away or off: nothing would warm the room.
+        if fit is not None and temp is not None and switch is not None and not passive:
             self._predict(now, room_id, c, switch, temp, fit, outdoor_at, source, records, view)
         for rec in records:
             self._freeze(now, room_id, rec)
@@ -515,6 +519,33 @@ class Optimum:
         for key in [k for k, v in stops.items() if v["switch_ts"] < ts - 3600]:
             del stops[key]
         return changed
+
+    def _passive(self):
+        """Why the integration is stood down (the Evohome controller is away or off), or None."""
+        controls = getattr(self.heating, "controls", None)
+        try:
+            return controls.passive_reason() if controls is not None else None
+        except Exception:  # noqa: BLE001 - the controller check must never break the planner
+            return None
+
+    def _stand_down(self, room_id):
+        """Drop a plan that has not begun; mark one under way interrupted, so it teaches nothing.
+
+        A room that was left to cool, or one the controller took over, says nothing about how
+        long a warm-up takes or how early to start it.
+        """
+        plan = self.plans.get(room_id)
+        self.waiting_plans.pop(room_id, None)
+        if plan is None:
+            return False
+        if not plan.started:
+            del self.plans[room_id]
+        elif not plan.interrupted:
+            self.plans[room_id] = replace(plan, interrupted=True)
+        else:
+            return False
+        self._dirty = True
+        return True
 
     def _predict(self, now, room_id, c, switch, temp, fit, outdoor_at, source, records, view):
         current_sp, switch_at, next_sp = switch
@@ -877,7 +908,7 @@ class Optimum:
         """
         now = now or dt_util.utcnow()
         plan = self.plans.get(room_id)
-        if plan is None or now >= plan.switch_at:
+        if plan is None or now >= plan.switch_at or self._passive():
             return None
         if not plan.started and now >= plan.start_at:
             reason = "planned"

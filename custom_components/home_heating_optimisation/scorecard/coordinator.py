@@ -28,6 +28,7 @@ from .core import (
     add_gas,
     add_globe,
     add_meter_gas,
+    add_passive,
     add_sample,
     add_spread,
     add_write,
@@ -195,6 +196,8 @@ class Scorecard:
             meter_live=meter_live,
         )
         self._globe(day, now, minutes, bdata)
+        passive = getattr(controls, "passive_reason", None)
+        add_passive(day, minutes, bool(passive and passive()))
         away = getattr(controls, "away", None)
         if away is not None:
             add_away(day, minutes, away.setback_k)

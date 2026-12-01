@@ -313,6 +313,15 @@ class HhoRoomsCard extends HTMLElement {
       : h.away_status === "heading_home"
         ? `<span title="Everyone is out, but someone has left work: targets are back to normal until someone is home">Away<b>heading home</b></span>`
         : "";
+    const pausedWhy = String(h.paused || "");
+    const pausedShort = /\bin away\b/.test(pausedWhy)
+      ? "Evohome away"
+      : /\bin off\b/.test(pausedWhy)
+        ? "Evohome off"
+        : "resuming";
+    const paused = h.paused
+      ? `<span title="${esc(pausedWhy)}: Home Heating Optimisation is not controlling anything until the controller is back in auto">Paused<b>${pausedShort}</b></span>`
+      : "";
     const columns = Number(this._config.columns);
     const cols = Number.isInteger(columns) && columns > 0 ? `style="--cols:${columns}"` : "";
     const body = !state
@@ -335,6 +344,7 @@ class HhoRoomsCard extends HTMLElement {
         <span>Return<b>${fmt(h.return, 0)}°</b></span>
         <span class="${h.burner ? "on" : ""}">Burner<b>${h.burner ? "on" : "off"}</b></span>
         ${String(h.mode || "").startsWith("dhw") ? "<span>Hot water <b>charging</b></span>" : ""}
+        ${paused}
         ${away}
       </div>
       ${body}
