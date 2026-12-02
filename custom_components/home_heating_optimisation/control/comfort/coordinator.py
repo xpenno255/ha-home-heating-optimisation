@@ -1291,6 +1291,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             manual_setpoint=float(msp) if msp is not None else None,
             window_open_since=dt("window_open_since"),
             window_closed_at=dt("window_closed_at"),
+            window_override_engaged=bool(self._store.get("window_override_engaged")),
             recent_writes=tuple(recent),
         )
 
@@ -1312,6 +1313,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._store.set(
             "window_closed_at", m.window_closed_at.isoformat() if m.window_closed_at else None
         )
+        self._store.set("window_override_engaged", m.window_override_engaged)
         self._store.set("recent_writes", [[v, at.isoformat()] for v, at in m.recent_writes])
 
     def _any_on(self, entity_ids: list[str]) -> bool:
@@ -2306,6 +2308,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     inputs.memory,
                     window_open_since=memory.window_open_since,
                     window_closed_at=memory.window_closed_at,
+                    window_override_engaged=memory.window_override_engaged,
                 )
                 d.reason = decision.reason + " (service call failed; will retry)"
         manual = (memory.manual_detected_at, memory.manual_release_at, memory.manual_setpoint)

@@ -377,6 +377,7 @@ def test_window_close_delay_keeps_setback_then_resumes():
         last_written_setpoint=10.0,
         last_written_at=T0 - timedelta(minutes=1),
         window_open_since=T0 - timedelta(minutes=30),
+        window_override_engaged=True,
     )
     d = decide(inputs(params=p, any_window_open=False, memory=m, zone=ZoneState(10.0, 19.0)))
     assert d.state is State.WINDOW_OPEN and d.memory.window_closed_at == T0
@@ -390,6 +391,71 @@ def test_window_close_delay_keeps_setback_then_resumes():
         )
     )
     assert d2.state is State.ACTIVE and d2.action is Action.WRITE and d2.setpoint == 19.5
+
+
+def test_short_opening_does_not_start_the_close_delay():
+    # 2 Dec 07:26 Kitchen bifold: open 3 s, seen by one room check, then closed. The room
+    # must carry on as normal, not sit at the window setpoint for the close delay.
+    p = PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15)
+    d = decide(inputs(params=p, any_window_open=True))
+    assert d.state is State.ACTIVE and not d.memory.window_override_engaged
+    d2 = decide(
+        inputs(params=p, any_window_open=False, now=T0 + timedelta(minutes=1), memory=d.memory)
+    )
+    assert d2.state is State.ACTIVE and d2.setpoint != 10.0
+    assert d2.memory.window_open_since is None and d2.memory.window_closed_at is None
+
+
+def test_opening_just_under_the_delay_does_not_start_the_close_delay():
+    # Last check while open at 4 min, first check closed at 5 min: the setback never
+    # started, so closing must not start the close delay either.
+    p = PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15)
+    d = decide(inputs(params=p, any_window_open=True))
+    d = decide(
+        inputs(params=p, any_window_open=True, now=T0 + timedelta(minutes=4), memory=d.memory)
+    )
+    assert d.state is State.ACTIVE
+    d = decide(
+        inputs(params=p, any_window_open=False, now=T0 + timedelta(minutes=5), memory=d.memory)
+    )
+    assert d.state is State.ACTIVE and d.memory.window_closed_at is None
+
+
+def test_long_opening_keeps_the_close_delay():
+    p = PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15)
+    d = decide(inputs(params=p, any_window_open=True))
+    d = decide(
+        inputs(params=p, any_window_open=True, now=T0 + timedelta(minutes=6), memory=d.memory)
+    )
+    assert d.state is State.WINDOW_OPEN and d.memory.window_override_engaged
+    closed = T0 + timedelta(minutes=8)
+    d = decide(inputs(params=p, any_window_open=False, now=closed, memory=d.memory))
+    assert d.state is State.WINDOW_OPEN and d.memory.window_closed_at == closed
+    assert not d.memory.window_override_engaged
+    # Reopened briefly inside the close delay: the earlier setback does not count for it.
+    d = decide(
+        inputs(params=p, any_window_open=True, now=closed + timedelta(minutes=2), memory=d.memory)
+    )
+    assert not d.memory.window_override_engaged
+    d = decide(
+        inputs(params=p, any_window_open=False, now=closed + timedelta(minutes=3), memory=d.memory)
+    )
+    assert d.state is State.ACTIVE and d.memory.window_closed_at is None
+
+
+def test_short_opening_in_shadow_reports_nothing_after_closing():
+    p = PolicyParams(window_open_delay_minutes=5)
+    d = decide(inputs(params=p, shadow_mode=True, any_window_open=True))
+    d = decide(
+        inputs(
+            params=p,
+            shadow_mode=True,
+            any_window_open=False,
+            now=T0 + timedelta(minutes=1),
+            memory=d.memory,
+        )
+    )
+    assert d.state is State.SHADOW and d.would_write != 10.0
 
 
 def test_open_external_door_writes_window_setpoint():
