@@ -89,6 +89,9 @@ class OverrideMemory:
     manual_setpoint: float | None = None  # the hand-set value; a different value restarts the hold
     window_open_since: datetime | None = None
     window_closed_at: datetime | None = None
+    # The setback started during the current opening (it stayed open for the open delay).
+    # Only then does closing start the close delay: a shorter opening changes nothing.
+    window_override_engaged: bool = False
     # Our recent writes as ``(setpoint, written_at)``, newest last (see recent_write_minutes).
     recent_writes: tuple = ()
 
@@ -193,11 +196,22 @@ def _update_window_memory(inp: PolicyInputs) -> OverrideMemory:
     m = inp.memory
     if inp.any_window_open:
         if m.window_open_since is None:
-            return replace(m, window_open_since=inp.now, window_closed_at=None)
+            m = replace(
+                m, window_open_since=inp.now, window_closed_at=None, window_override_engaged=False
+            )
+        if not m.window_override_engaged and inp.now - m.window_open_since >= timedelta(
+            minutes=inp.params.window_open_delay_minutes
+        ):
+            m = replace(m, window_override_engaged=True)
         return m
     if m.window_open_since is not None:
-        # transition open -> closed: start the close delay
-        return replace(m, window_open_since=None, window_closed_at=inp.now)
+        # transition open -> closed: start the close delay, but only after a setback that
+        # actually started. A door opened for a few seconds must not cost the room
+        # the close delay at the window setpoint (Kitchen bifold, 20 Nov - 2 Dec).
+        closed_at = inp.now if m.window_override_engaged else None
+        return replace(
+            m, window_open_since=None, window_closed_at=closed_at, window_override_engaged=False
+        )
     return m
 
 

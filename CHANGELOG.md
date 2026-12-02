@@ -2,6 +2,12 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.36.1 - a door or window opened for a moment no longer sets a room back
+
+- **Fix: the close delay now only follows a setback that started.** A room goes to its window setpoint once an outside door or window has been open for the open delay (5 minutes), and stays there for the close delay (15 minutes) after it shuts. Until now the close delay started whenever the contact was seen open by a room check and then closed, however short the opening: a door opened for a few seconds put the room at 10 °C for 15 minutes. Now an opening shorter than the open delay changes nothing; the room carries on as before. The same applies in shadow, where the room's reason and `would_write` no longer report a setback after a short opening.
+- Why: on 2 Dec at 07:26 the Kitchen bifold was open for 3 seconds and the Kitchen went to 10 °C until 07:42. Over 18 Nov - 2 Dec all 100 bifold openings were under 5 minutes, yet the Kitchen sat at 10 °C 15 times (about 3.5 hours), every time after an opening of 2-90 seconds that a room check happened to catch.
+- The room keeps a new memory flag, `window_override_engaged`, so a restart during an opening does not lose it.
+
 ## 0.36.0 - the integration stands down while the Evohome controller is in away or off
 
 - **The controller's system mode is the switch.** While `climate.controller` reports `away` or `heat_off` (set by the app, the controller or an automation such as the holiday one), nothing here writes to the heating: the rooms, the boiler flow setpoint, the warm-up boost and catch-up, the pre-heat planner, the heat-spreading lift and the hot water schedule all stand down, and Evohome runs on its own defaults. Set it back to Auto and everything resumes. No new setting: change the mode on the controller.
