@@ -511,7 +511,9 @@ async def test_a_stand_in_reading_teaches_nothing(hass, controlled, freezer):  #
     # The room's sensor drops out; the thermostat's reading stands in for it.
     hass.states.async_set("sensor.air", "unavailable")
     await at(hass, controls, optimum, freezer, SWITCH - 8 * MIN, zone=20.0)
-    assert room.data.air_temp == 20.0 and room.data.air_temp_source != "sensor.air"
+    # (Corrected by the two sensors' usual difference: a few hundredths here.)
+    assert abs(room.data.air_temp - 20.0) < 0.1 and room.data.air_temp_source != "sensor.air"
+    assert room.data.air_standin and room.data.air_standin_reason == "unavailable"
     assert room.data.air_quality == "fallback" and not room.data.air_qualified
     assert optimum._observation("study")["qualified"] is False
     await at(hass, controls, optimum, freezer, SWITCH + 11 * MIN, zone=20.95)
@@ -584,6 +586,9 @@ async def test_a_reading_from_before_the_start_teaches_nothing_until_a_new_one_a
 
 
 async def test_a_sensor_gone_quiet_is_not_planned_from(hass, controlled, freezer):  # noqa: F811
+    # The planner's own age limit is what is tested here: with the sensor watch on, the
+    # room would hand over to the thermostat's reading at the same three hours.
+    controlled["sensor_watch"] = {"sensor_watch_enabled": False}
     # The room's sensor and its humidity are one device, as a battery sensor is.
     registry, devices = er.async_get(hass), dr.async_get(hass)
     owner = MockConfigEntry(domain="test")

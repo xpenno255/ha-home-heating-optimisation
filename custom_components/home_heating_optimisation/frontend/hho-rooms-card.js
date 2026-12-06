@@ -24,6 +24,8 @@ const STATES = {
 
 const FLAME =
   '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c1 4 6 6.5 6 12a6 6 0 0 1-12 0c0-3 2-5 3-7 .8 1.6 1.4 2.6 2 3 0-3 1-6 1-8z"/></svg>';
+const ALERT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 2.8 19.5h18.4L12 3.5Z"/><path d="M12 10v4.5"/><path d="M12 17.2v.1"/></svg>';
 const CLOCK =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
 
@@ -84,6 +86,8 @@ ha-card{display:block;overflow:hidden;container:hho / inline-size;color:var(--in
 .room[data-entity]{cursor:pointer}.room[data-entity]:hover{background:color-mix(in srgb,var(--ink) 4%,var(--tile))}.room[data-entity]:focus-visible{outline:2px solid var(--primary-color,#03a9f4);outline-offset:-2px}
 .pre{display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:1.5;color:var(--ink);padding:6px 9px;border-left:2px solid var(--pre);border-radius:0 5px 5px 0;background:color-mix(in srgb,var(--pre) 10%,var(--tile))}
 .pre svg{width:14px;height:14px;flex:none;margin-top:2px;color:var(--pre)}
+.pre.warn{border-left-color:var(--heat);background:color-mix(in srgb,var(--heat) 12%,var(--tile))}
+.pre.warn svg{color:var(--heat)}
 .empty{padding:24px;color:var(--muted)}
 /* The dashboard column, not the browser viewport, controls the tile count. */
 @container hho (min-width:300px){.grid{--cols:2}}
@@ -247,6 +251,7 @@ class HhoRoomsCard extends HTMLElement {
       <div class="evo"><span title="Target written to the Evohome zone: HHO target, sensor-match offset and overdrive or heat-spreading lift">Evohome told <b>${fmt(r.evohome)}°</b></span><span class="evo-drive">${pushLabel}<span class="od ${odc}" title="${esc(pushWhy)}">${ods}</span></span></div>
       <div class="valve${quietValve ? " zero" : ""}"><span>Valve</span><div class="meter"><i style="width:${demand}%"></i></div><b>${hasDemand ? `${Number(r.demand)}%` : "–"}</b></div>
       ${preText ? `<div class="pre">${CLOCK}<span>${esc(preText)}</span></div>` : ""}
+      ${r.sensor_note ? `<div class="pre warn" title="The sensor this room is controlled from. While it is silent the thermostat's own reading stands in.">${ALERT}<span>${esc(r.sensor_note)}</span></div>` : ""}
     </div>`;
   }
 

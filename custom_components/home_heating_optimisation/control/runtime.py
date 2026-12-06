@@ -23,6 +23,7 @@ from .boiler.warmup_policy import warmup_config
 from .comfort.const import CONF_RUN_INTERVAL
 from .comfort.coordinator import OTCoordinator
 from .comfort.hub import OTHubData
+from .sensor_watch import stale_limit
 from .spread import CALLING_DEMAND, Spread, SpreadInputs, SpreadRoom
 from .store import ControlStore
 from .system_mode import SystemModeGate
@@ -224,6 +225,7 @@ class Controls:
                 away_setback=self.away_setback,
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
                 passive_hint=self.passive_reason,
+                stale_limit=lambda: stale_limit(self.heating.config),
             )
             c.mode = "shadow"
             c.journal_room_id = room_id
@@ -660,6 +662,7 @@ class Controls:
                 if c.data
             },
             "gateways": self.gateway_report(),
+            "sensors": self.sensor_watch_report(),
             "dhw_schedule": self.dhw_report(),
             "dhw_cutoff": self.dhw_cutoff_report(),
             "optimum": self.optimum_report(),
@@ -803,6 +806,15 @@ class Controls:
         try:
             return optimum.report()
         except Exception as err:  # noqa: BLE001 - reporting must not break the report
+            return {"status": "error", "last_error": f"{type(err).__name__}: {err}"}
+
+    def sensor_watch_report(self):
+        watch = getattr(self.heating, "sensor_watch", None)
+        if watch is None:
+            return {"status": "unconfigured"}
+        try:
+            return watch.report()
+        except Exception as err:  # noqa: BLE001 - monitoring must not break the report
             return {"status": "error", "last_error": f"{type(err).__name__}: {err}"}
 
     def gateway_report(self):

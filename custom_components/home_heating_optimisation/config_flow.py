@@ -52,6 +52,9 @@ from .control.configuration import (
     update_room,
     validate_control_rooms,
 )
+from .control.sensor_watch import RANGES as SENSOR_WATCH_RANGES
+from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
+from .control.sensor_watch import sensor_watch_config
 from .control.store import ControlStore
 from .dhw.cutoff_policy import DEFAULTS as CUTOFF_DEFAULTS
 from .dhw.cutoff_policy import MAX_MARGIN as CUTOFF_MAX_MARGIN
@@ -165,6 +168,7 @@ KEPT_SECTIONS = (
     "control",
     "mqtt_sources",
     "gateways",
+    SENSOR_WATCH_SECTION,
     "energy",
     "scorecard",
     AWAY_SECTION,
@@ -398,6 +402,7 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
                 "control",
                 "advisor",
                 "gateways",
+                "sensor_watch",
                 "energy",
                 "scorecard",
                 "dhw_schedule",
@@ -872,6 +877,24 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
         return self.async_show_form(
             step_id="gateways", errors=errors, data_schema=vol.Schema(schema)
         )
+
+    async def async_step_sensor_watch(self, user_input=None):
+        """When a room's own sensor counts as silent, and what the user is told."""
+        self.current = effective_config(self.config_entry)
+        old = sensor_watch_config(self.current)
+        if user_input is not None:
+            options = sensor_watch_config({SENSOR_WATCH_SECTION: user_input})
+            return self.async_create_entry(
+                title=NAME, data={**self.current, SENSOR_WATCH_SECTION: options}
+            )
+        schema = {vol.Optional("sensor_watch_enabled", default=old["sensor_watch_enabled"]): bool}
+        for key, (low, high) in SENSOR_WATCH_RANGES.items():
+            schema[vol.Optional(key, default=old[key])] = vol.All(
+                vol.Coerce(int), vol.Range(min=low, max=high)
+            )
+        schema[vol.Optional("sensor_notify", default=old["sensor_notify"])] = bool
+        schema[vol.Optional("sensor_events", default=old["sensor_events"])] = bool
+        return self.async_show_form(step_id="sensor_watch", data_schema=vol.Schema(schema))
 
     async def async_step_dhw_schedule(self, user_input=None):
         """Optional weekly higher cylinder target; Evohome keeps the DHW schedule."""

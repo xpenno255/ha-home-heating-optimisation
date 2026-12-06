@@ -341,15 +341,25 @@ async def test_overdrive_is_frozen_while_the_room_sensor_is_missing(  # noqa: F8
     await c.refresh()
     assert room.data.air_temp_source == "sensor.air" and room.data.overdrive_k == 1.0
     assert room._store.get("overdrive")["value"] == 1.0
-    # The room sensor drops out: the air reading falls back, but the push is not cut.
+    # The room sensor drops out: the thermostat's reading stands in, corrected by the two
+    # sensors' usual difference (18 - 22), and the push is not cut.
     hass.states.async_set("sensor.air", "unavailable")
     freezer.tick(timedelta(minutes=1))
     await c.refresh()
-    assert room.data.air_temp_source != "sensor.air" and room.data.air_temp == 22.0
+    assert room.data.air_temp_source != "sensor.air" and room.data.air_temp == 18.0
+    assert room.data.air_standin and room.data.air_standin_reason == "unavailable"
+    assert room.data.sensor_gap_k == -4.0
     assert room.data.overdrive_k == 1.0
-    # Still missing after the hold: the thermostat's reading is accepted.
+    # Still missing after the hold: the corrected reading says what the room sensor would,
+    # so the push stands.
     freezer.tick(AIR_FALLBACK_HOLD + timedelta(minutes=1))
     await c.refresh()
+    assert room.data.air_temp == 18.0 and room.data.overdrive_k == 1.0
+    # With no difference on record the thermostat's own reading is all there is, and after
+    # the hold it is accepted as it stands.
+    room._store.set("sensor_gap", None)
+    await c.refresh()
+    assert room.data.air_temp == 22.0 and room.data.sensor_gap_k == 0.0
     assert room.data.overdrive_k < 0
     # Back again: the hold is rearmed for the next drop-out.
     hass.states.async_set("sensor.air", 18, {"unit_of_measurement": "°C"})

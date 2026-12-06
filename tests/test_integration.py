@@ -129,6 +129,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
     config["dhw_boiler"] = {"anticycle_enabled": True, "anticycle_entity": "number.burn"}
     config["scorecard"] = {"globe_entity": "sensor.globe", "globe_room": "study"}
     config["away"] = {"enabled": True, "people": ["person.a"], "first_k": 0.5}
+    config["sensor_watch"] = {"sensor_watch_enabled": True, "sensor_stale_minutes": 240}
     entry = await setup(hass, config)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
@@ -151,6 +152,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
         "dhw_boiler",
         "scorecard",
         "away",
+        "sensor_watch",
     ):
         assert saved[section] == config[section], section
 
