@@ -259,6 +259,15 @@ class OTCoordinatorData:
     # Room state
     air_temp: float | None = None
     air_temp_source: str = ""
+    # The sensor chosen for this room's air temperature ("" when it is the thermostat's
+    # own), when it was last heard from, and whether another reading is standing in for it
+    # this cycle and why: it is unavailable, or it has kept its last value for longer than
+    # the sensor watch allows. The stand-in is the zone's own temperature plus the two
+    # sensors' usual difference (the stored sensor gap), when one is known.
+    air_sensor: str = ""
+    air_heard_at: datetime | None = None
+    air_standin: bool = False
+    air_standin_reason: str = ""
     # The accepted air reading as an observation: when its source was last written, when
     # its value last changed, and whether it is a new report from the room's own sensor ("ok") or something lesser
     # ("fallback", "unchanged since the start", "not heard since the start", "no
@@ -354,6 +363,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         away_setback=None,
         spread_hint=None,
         passive_hint=None,
+        stale_limit=None,
     ) -> None:
         self._cycle_lock = asyncio.Lock()
         self._entry = entry
@@ -380,6 +390,13 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # ``() -> str | None``: why the integration must stand down (the Evohome controller
         # is in away or off), or None. While set the room is left alone, as in holiday mode.
         self._passive_hint = passive_hint or (lambda: None)
+        # ``() -> timedelta | None``: how long the room's own air sensor may go unheard
+        # before the thermostat's reading stands in (the sensor watch); None: no limit.
+        self._stale_limit = stale_limit or (lambda: None)
+        # This cycle's verdict on the room's own air sensor (see _air_temperature).
+        self._air_sensor = ""
+        self._air_standin_reason = ""
+        self._air_heard_at: datetime | None = None
         self._overdrive = self._restored_overdrive(store)
         self._air_fallback_since: datetime | None = None
         # The room sensor's value when first seen after this start, and when that was;
@@ -983,26 +1000,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
 
         if self._obs_new or not self._evidence_restart:
             offer(changed, "value change")
-        registry = er.async_get(self.hass)
-        entry = registry.async_get(entity_id)
-        siblings = []
-        if entry is not None and entry.device_id is not None:
-            siblings = [
-                sibling
-                for sibling in er.async_entries_for_device(registry, entry.device_id)
-                if sibling.entity_id != entity_id and sibling.domain in ("sensor", "binary_sensor")
-            ]
-        for eid, sibling in [(entity_id, None), *((s.entity_id, s) for s in siblings)]:
-            state = self._state(eid)
-            if state is None or state.state in ("unavailable", "unknown"):
-                continue
-            if sibling is not None and self._is_measurement(sibling, state):
-                offer(state.last_changed, "device measurement change")
-            seen = state.attributes.get("last_seen")
-            if isinstance(seen, str):
-                seen = dt_util.parse_datetime(seen)
-            if isinstance(seen, datetime) and seen.tzinfo is not None:
-                offer(dt_util.as_utc(seen), "radio last seen")
+        for at, kind in self._heard_signs(entity_id):
+            if kind != "value change":
+                offer(at, kind)
         return best
 
     @staticmethod
@@ -1021,6 +1021,27 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         except TypeError, ValueError:
             return False
         return kind in EVIDENCE_CLASSES
+
+    def _stand_in_air(self, d: OTCoordinatorData, fallbacks: list[str]) -> bool:
+        """Correct the zone's temperature standing in for the room's own sensor.
+
+        The two sensors differ by a steady amount (a valve head by the radiator against a
+        sensor on a shelf: up to 0.9 K in this house), and the room is controlled in the
+        room sensor's terms. So while the zone's temperature stands in, the stored sensor
+        gap, their usual difference, is added to it, and the gap itself is left as it was:
+        the room is then held where it was held before its sensor stopped, for as long as
+        that takes to notice. Without a stored gap the zone's temperature stands as it is.
+        True when the reading was corrected.
+        """
+        primary = f"{self._config.get(CONF_PRIMARY_CLIMATE)}.current_temperature"
+        gap = self._store.get("sensor_gap")
+        if not d.air_standin or d.air_temp is None or d.air_temp_source != primary or gap is None:
+            return False
+        d.air_temp = round(d.air_temp + float(gap), 2)
+        fallbacks.append(
+            f"stand-in reading corrected by the usual sensor gap ({float(gap):+.1f} K)"
+        )
+        return True
 
     def _unheard_air(self, d: OTCoordinatorData, now: datetime, fallbacks: list[str]) -> bool:
         """Replace a thermostat reading that predates this start and looks stale.
@@ -1069,17 +1090,77 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         d.air_temp_source = f"{source} (unchanged since the start)"
         return True
 
+    def _heard_signs(self, entity_id):
+        """``(time, kind)`` for each sign that the device behind ``entity_id`` was heard.
+
+        The sensor's own value changing, another measurement the same device makes
+        changing (``EVIDENCE_CLASSES``), and any ``last_seen`` time an entity on the device
+        publishes. Unavailable entities give nothing. See ``_air_evidence`` for why a mere
+        write to the state machine is not one.
+        """
+        registry = er.async_get(self.hass)
+        entry = registry.async_get(entity_id)
+        siblings = []
+        if entry is not None and entry.device_id is not None:
+            siblings = [
+                sibling
+                for sibling in er.async_entries_for_device(registry, entry.device_id)
+                if sibling.entity_id != entity_id and sibling.domain in ("sensor", "binary_sensor")
+            ]
+        for eid, sibling in [(entity_id, None), *((s.entity_id, s) for s in siblings)]:
+            state = self._state(eid)
+            if state is None or state.state in ("unavailable", "unknown"):
+                continue
+            if sibling is None:
+                yield state.last_changed, "value change"
+            elif self._is_measurement(sibling, state):
+                yield state.last_changed, "device measurement change"
+            seen = state.attributes.get("last_seen")
+            if isinstance(seen, str):
+                seen = dt_util.parse_datetime(seen)
+            if isinstance(seen, datetime) and seen.tzinfo is not None:
+                yield dt_util.as_utc(seen), "radio last seen"
+
+    def _heard_at(self, entity_id, now):
+        """When the room's own sensor was last heard from, as far as its states show.
+
+        The newest of ``_heard_signs`` that is not in the future. After a restart of Home
+        Assistant every state is at least as new as the restart (integrations put their
+        cached values back then), so a sensor that died before it counts as heard at the
+        restart: the limit then runs from there, which is late but never wrong.
+        """
+        times = [at for at, _ in self._heard_signs(entity_id) if at is not None and at <= now]
+        return max(times) if times else None
+
     def _air_temperature(
-        self, geometry: RoomGeometry | None, fallbacks: list[str]
+        self, geometry: RoomGeometry | None, fallbacks: list[str], now: datetime | None = None
     ) -> tuple[float | None, str]:
+        """The room's air temperature and where it came from.
+
+        The room's own sensor when it has a reading that is not stale; else the zone's
+        temperature, else the backup climate entity's. Stale is the sensor watch's rule: a
+        reading whose device has given no sign of life (``_heard_at``) for longer than the
+        limit is a number left behind by a sensor that stopped, not a measurement.
+        """
         preferred = self._config.get("air_temp_sensor") or (
             geometry.preferred_air_temperature_entity if geometry else None
         )
+        now = now or dt_util.utcnow()
+        self._air_sensor, self._air_standin_reason, self._air_heard_at = preferred or "", "", None
         val = self._temperature_state(preferred)
+        if preferred and val is None:
+            self._air_standin_reason = "unavailable"
+        elif preferred:
+            self._air_heard_at = self._heard_at(preferred, now)
+            limit = self._stale_limit()
+            if limit and self._air_heard_at is not None and now - self._air_heard_at > limit:
+                minutes = round((now - self._air_heard_at).total_seconds() / 60)
+                self._air_standin_reason = f"not heard from for {minutes} min"
+                val = None
         if val is not None:
             return val, preferred or ""
         if preferred:
-            fallbacks.append(f"preferred air sensor {preferred} unavailable")
+            fallbacks.append(f"preferred air sensor {preferred} {self._air_standin_reason}")
         primary = self._config.get(CONF_PRIMARY_CLIMATE)
         val = self._temperature_attr(primary, "current_temperature")
         if val is not None:
@@ -2016,14 +2097,18 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 env = replace(env, t_out_opaque=lagged)
             if env.t_out_opaque is not None:
                 d.outdoor_opaque = round(env.t_out_opaque, 2)
-        d.air_temp, d.air_temp_source = self._air_temperature(geometry, fallbacks)
+        d.air_temp, d.air_temp_source = self._air_temperature(geometry, fallbacks, now)
         d.zone_temp = self._temperature_attr(
             self._config.get(CONF_PRIMARY_CLIMATE), "current_temperature"
         )
+        d.air_sensor, d.air_heard_at = self._air_sensor, self._air_heard_at
+        d.air_standin = bool(d.air_sensor) and d.air_temp_source != d.air_sensor
+        d.air_standin_reason = self._air_standin_reason if d.air_standin else ""
         source_read = d.air_temp_source
+        stood_in = self._stand_in_air(d, fallbacks)
         unheard = self._unheard_air(d, now, fallbacks)
         self._air_observation(d, geometry, source_read, unheard, now)
-        if unheard:
+        if unheard or stood_in:
             # The stored gap stands: a made-up reading must not teach the filter anything.
             d.sensor_gap_k = round(float(self._store.get("sensor_gap")), 2)
         else:

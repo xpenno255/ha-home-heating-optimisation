@@ -13,6 +13,7 @@ from .analytics.coordinator import AnalyticsCoordinator
 from .card import async_register_card
 from .const import DOMAIN
 from .control.runtime import Controls
+from .control.sensor_watch import SensorWatch
 from .coordinator import HeatingCoordinator
 from .dhw.coordinator import DhwSchedule
 from .dhw.cutoff import DhwCutoff
@@ -89,6 +90,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     await coordinator.advisor.initialise()
     coordinator.gateways = GatewayMonitor(hass, entry, coordinator)
     entry.async_on_unload(coordinator.gateways.stop)
+    coordinator.sensor_watch = SensorWatch(hass, entry, coordinator)
+    entry.async_on_unload(coordinator.sensor_watch.stop)
     if meter_specs(coordinator.config):
         try:
             coordinator.energy = EnergyEvidence(hass, entry, coordinator)
@@ -136,6 +139,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     if coordinator.analytics:
         coordinator.analytics.start()
     coordinator.gateways.start()
+    coordinator.sensor_watch.start()
     if coordinator.energy:
         try:
             coordinator.energy.start()

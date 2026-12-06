@@ -42,6 +42,7 @@ KINDS = (
     "warmup_boost",
     "preheat",
     "dhw_anticycle",
+    "sensor_watch",
 )
 ORIGINS = ("controller", "user", "service", "source", "advisor", "unknown")
 UNKNOWN = "unknown"

@@ -83,6 +83,7 @@
           "control": "Comfort and boiler control",
           "advisor": "Heating Advisor",
           "gateways": "Gateway monitoring",
+          "sensor_watch": "Room sensor watch",
           "energy": "Metered energy evidence",
           "scorecard": "Daily scorecard: black globe",
           "dhw_schedule": "DHW target schedule",
@@ -292,6 +293,24 @@
         "data_description": {
           "gateway_offline_minutes": "Off, unavailable, unknown or missing for at least this long raises one repairs issue per gateway. Startup waits at least this long (minimum two minutes) before alerting.",
           "gateway_events": "Fires home_heating_optimisation_gateway_unresponsive and home_heating_optimisation_gateway_recovered for your own notify automations."
+        }
+      },
+      "sensor_watch": {
+        "title": "Room sensor watch",
+        "description": "A room is controlled from the air sensor chosen for it. When that sensor is unavailable, the thermostat's own reading stands in, corrected by the two sensors' usual difference. With the watch on, the same happens when the sensor has not been heard from for the time below: a sensor whose battery has died often keeps its last value for hours. You are told when a room has run on the stand-in reading for a while, and when a room sensor's battery is low.",
+        "data": {
+          "sensor_watch_enabled": "Watch the room sensors",
+          "sensor_stale_minutes": "Silent after (minutes)",
+          "sensor_alert_minutes": "Tell me after (minutes on the stand-in reading)",
+          "sensor_battery_percent": "Battery warning at or under (%)",
+          "sensor_notify": "Send persistent notifications",
+          "sensor_events": "Fire room sensor events"
+        },
+        "data_description": {
+          "sensor_stale_minutes": "No change in any of the sensor's measurements (temperature, humidity) and no radio contact for this long counts as silent. Keep it well above the sensor's quietest normal spell: three hours suits sensors that report a 0.1 degree change.",
+          "sensor_alert_minutes": "One repairs issue per room once it has been controlled from the stand-in reading for this long. Short drop-outs, as after a restart, pass without one.",
+          "sensor_battery_percent": "Read from the battery level entity on the sensor's own device. 0 turns the warning off.",
+          "sensor_events": "Fires home_heating_optimisation_room_sensor_silent, home_heating_optimisation_room_sensor_recovered and home_heating_optimisation_room_sensor_battery_low for your own notify automations."
         }
       },
       "energy": {
@@ -1152,6 +1171,14 @@
     "dhw_schedule_restore": {
       "title": "DHW target could not be restored",
       "description": "The DHW target schedule could not confirm that {entity} returned to {target} \u00b0C. Check the stored hot water setpoint in Evohome and set it back manually if needed. The schedule keeps trying and clears this when the normal target is observed."
+    },
+    "room_sensor_silent": {
+      "title": "{room}: room sensor not reporting",
+      "description": "The {room} room sensor ({entity}) is {reason}. Since {since} ({minutes} minutes) the room has been controlled from its thermostat's own reading instead, corrected by the two sensors' usual difference where one is known. Heating carries on. Check the sensor's batteries and that it is in range."
+    },
+    "room_sensor_battery": {
+      "title": "{room}: room sensor battery low",
+      "description": "The battery of the {room} room sensor is at {level} % ({entity}). The room is controlled from this sensor; when it stops, the thermostat's own reading stands in. Replace the batteries."
     }
   },
   "selector": {

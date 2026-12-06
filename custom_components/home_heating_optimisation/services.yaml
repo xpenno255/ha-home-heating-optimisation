@@ -49,6 +49,7 @@ get_journal:
             - warmup_boost
             - preheat
             - dhw_anticycle
+            - sensor_watch
     room_id:
       selector:
         text:

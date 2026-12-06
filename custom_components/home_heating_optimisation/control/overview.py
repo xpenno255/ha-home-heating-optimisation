@@ -74,6 +74,15 @@ def spread_lift(d):
     return d.spread_k if d.spread_k > d.overdrive_k else None
 
 
+def _sensor_note(controls, room_id):
+    """The sensor watch's line for this room (its sensor is silent, or its battery low)."""
+    watch = getattr(getattr(controls, "heating", None), "sensor_watch", None)
+    try:
+        return watch.note(room_id) if watch is not None else None
+    except Exception:  # noqa: BLE001 - a note must never break the card
+        return None
+
+
 def room_view(controls, room_id, c, preheat, cooling=None):
     """What the card shows for one room."""
     d = c.data
@@ -113,6 +122,7 @@ def room_view(controls, room_id, c, preheat, cooling=None):
         "calling": bool(demand),
         "preheat": pre,
         "climate": climate,
+        "sensor_note": _sensor_note(controls, room_id),
     }
 
 
