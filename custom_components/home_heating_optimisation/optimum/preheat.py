@@ -189,12 +189,18 @@ class PreheatPlan:
         )
 
 
-# Learning the lead from how a pre-heat turned out. A room within this much of its goal at
-# the switchpoint was on time (0.1 K sensor steps and a reading up to ten minutes from the
-# switchpoint leave about that much doubt); otherwise the shortfall is turned into minutes
-# at the pace the plan climbed at. The extra lead stays within these limits, and one
-# arrival never moves it by more than LEAD_STEP_MAX.
-ARRIVAL_DEADBAND_K = 0.2
+# Learning the lead from how a pre-heat turned out. A room within the comfort tolerance of
+# its goal has arrived, both for the arrival time and at the switchpoint: one line for both
+# (until 0.36.2 the switchpoint was held to 0.2 K while arrival meant 0.3 K, so a room that
+# had arrived and stayed put was still scored short). A shortfall or an overshoot at the
+# switchpoint is turned into minutes at the pace the plan itself climbed at, without the
+# learnt lead in it. A room that arrived more than EARLY_ARRIVAL_MINUTES before the
+# switchpoint and is still on its goal there started that much too early, which only ever
+# takes back extra lead that was learnt: it never moves a start to later than the model's
+# own plan (an overshoot at the switchpoint can). The extra lead stays within the limits
+# below, and one arrival never moves it by more than LEAD_STEP_MAX.
+ARRIVAL_TOLERANCE_K = 0.3
+EARLY_ARRIVAL_MINUTES = 10.0
 LEAD_BIAS_MIN = -30.0
 LEAD_BIAS_MAX = 60.0
 LEAD_STEP_MAX = 20.0
@@ -289,33 +295,78 @@ def held_back(plan) -> bool:
     )
 
 
-def lead_error_minutes(plan) -> float | None:
-    """Minutes the start was out by, from the room's temperature at the switchpoint.
+def lead_lesson(plan, tolerance=ARRIVAL_TOLERANCE_K) -> tuple[float | None, str]:
+    """What a finished pre-heat says about its start: (minutes it was out by, why).
 
-    Positive: it was short, so it should have started that much earlier. Negative: it was
-    over its goal. None when there is nothing fair to learn from: no captured reading, an
-    interrupted pre-heat, a plan that never started or was held back by hot water, or a
-    room that had no climb to make.
+    Positive minutes: it should have started that much earlier. Negative: later. None:
+    nothing fair to learn. The reasons:
+
+    - ``late``: never within ``tolerance`` of its goal before the switchpoint and short at
+      it. The shortfall, in minutes at the plan's pace.
+    - ``over``: more than ``tolerance`` over its goal at the switchpoint. The overshoot, in
+      minutes at the plan's pace.
+    - ``early``: on its goal at the switchpoint, having climbed there more than
+      ``EARLY_ARRIVAL_MINUTES`` before it. The minutes beyond that allowance; ``learn_lead``
+      lets this take back learnt lead only.
+    - ``on_time``: on its goal at the switchpoint, and not early.
+    - ``sagged``: it arrived before the switchpoint and was short again at it. That is the
+      room not being held, which no start time cures, so nothing is learnt: learning
+      "earlier" from it only lengthens the wait at the same shortfall, and learning
+      "later" would cost a room that is slow in cold weather.
+    - ``unusable``: no captured reading, an interrupted pre-heat, a plan that never
+      started or was held back by hot water, or a room that had no climb to make.
+
+    The pace is the plan's climb without the learnt lead (``climb_minutes`` carries it):
+    with it, the same shortfall counted for more minutes the longer the lead had grown.
     """
     if plan.interrupted or not plan.capture or plan.capture.get("method") is None:
-        return None
+        return None, "unusable"
     if not plan.started or plan.switch_temp is None or held_back(plan):
-        return None
+        return None, "unusable"
     rise = plan.goal - plan.start_temp
     if rise <= 0 or plan.climb_minutes <= 0:
-        return None
-    short = plan.goal - plan.switch_temp
-    if abs(short) <= ARRIVAL_DEADBAND_K:
-        return 0.0
-    return round(short * plan.climb_minutes / rise, 1)
+        return None, "unusable"
+    climb = plan.climb_minutes - plan.lead_bias_minutes
+    if climb <= 0:
+        climb = plan.climb_minutes
+    # Rounded: 20.6 - 20.4 is 0.2000000000000028 in floating point, which is not "within 0.2".
+    short = round(plan.goal - plan.switch_temp, 2)
+    edge = tolerance + 1e-9
+    early = 0.0
+    # An arrival only times the start if the room had a climb to make: one that began
+    # inside the tolerance "arrived" at once, whenever it started.
+    if plan.arrived_at is not None and rise > edge:
+        ahead = (plan.switch_at - plan.arrived_at).total_seconds() / 60
+        early = round(max(0.0, ahead - EARLY_ARRIVAL_MINUTES), 1)
+    if short > edge:
+        if plan.arrived_at is not None and plan.arrived_at < plan.switch_at:
+            return None, "sagged"
+        return round(short * climb / rise, 1), "late"
+    if short < -edge:
+        return round(short * climb / rise, 1), "over"
+    if early > 0:
+        return -early, "early"
+    return 0.0, "on_time"
 
 
-def learn_lead(bias, error_minutes, gain) -> float:
-    """The extra lead after one more arrival: a share (``gain``) of the error is taken up."""
+def lead_error_minutes(plan, tolerance=ARRIVAL_TOLERANCE_K) -> float | None:
+    """Minutes the start was out by (see ``lead_lesson``); None when nothing is learnt."""
+    return lead_lesson(plan, tolerance)[0]
+
+
+def learn_lead(bias, error_minutes, gain, lesson="") -> float:
+    """The extra lead after one more arrival: a share (``gain``) of the error is taken up.
+
+    An ``early`` lesson (see ``lead_lesson``) stops at zero: it takes back lead that was
+    learnt, and leaves a lead already at or below zero where it is.
+    """
     if error_minutes is None or not gain or gain <= 0:
         return bias
     step = max(-LEAD_STEP_MAX, min(LEAD_STEP_MAX, gain * error_minutes))
-    return round(max(LEAD_BIAS_MIN, min(LEAD_BIAS_MAX, bias + step)), 1)
+    after = max(LEAD_BIAS_MIN, min(LEAD_BIAS_MAX, bias + step))
+    if lesson == "early":
+        after = max(after, min(bias, 0.0))
+    return round(after, 1)
 
 
 @dataclass(frozen=True)

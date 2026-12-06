@@ -25,6 +25,7 @@ from custom_components.home_heating_optimisation.optimum.preheat import (
     charge_length,
     finalise_capture,
     lead_error_minutes,
+    lead_lesson,
     learn_lead,
     next_dhw_on,
     note_report,
@@ -136,12 +137,13 @@ def test_the_lead_error_is_the_shortfall_at_the_switchpoint_in_minutes():
     # 3 K to climb in 60 minutes: 20 minutes per degree.
     assert lead_error_minutes(captured(20.4)) == 12.0  # 0.6 short
     assert lead_error_minutes(captured(21.5)) == -10.0  # half a degree over
-    # Within 0.2 K either way is on time: a 0.1 K sensor step and a reading some minutes
-    # from the switchpoint cannot tell it apart.
+    # Within the comfort tolerance (0.3 K) either way is on time: the line a room crosses
+    # to count as arrived is the line it is held to at the switchpoint.
     assert lead_error_minutes(captured(20.85)) == 0.0
-    assert lead_error_minutes(captured(20.8)) == 0.0
-    assert lead_error_minutes(captured(21.2)) == 0.0
-    assert lead_error_minutes(captured(20.7)) == 6.0
+    assert lead_error_minutes(captured(20.7)) == 0.0
+    assert lead_error_minutes(captured(21.3)) == 0.0
+    assert lead_error_minutes(captured(20.6)) == 8.0
+    assert lead_error_minutes(captured(20.6), tolerance=0.5) == 0.0
     # Nothing fair to learn from.
     assert lead_error_minutes(plan(switch_temp=None)) is None
     assert lead_error_minutes(plan(switch_temp=20.0)) is None  # a number nobody captured
@@ -165,6 +167,59 @@ def reports(*pairs, base=None):
     for minutes, value in pairs:
         p = note_report(p, SWITCH + timedelta(minutes=minutes), value)
     return finalise_capture(p)
+
+
+def test_a_shortfall_exactly_on_the_tolerance_is_on_time_despite_floating_point():
+    # 20.6 - 20.3 is 0.3000000000000007 in floating point; it is still "within 0.3".
+    p = captured(20.3, goal=20.6, start_temp=19.8)
+    assert p.goal - p.switch_temp > 0.3 and lead_lesson(p) == (0.0, "on_time")
+
+
+def test_the_shortfall_is_converted_at_the_plan_pace_without_the_learnt_lead():
+    # The climb carries the learnt lead: 20 minutes of model plus 40 learnt. The same
+    # 0.6 K shortfall must not count for three times the minutes because of it.
+    plain = captured(20.4, climb_minutes=20.0)
+    grown = captured(20.4, climb_minutes=60.0, lead_bias_minutes=40.0)
+    assert lead_lesson(plain) == lead_lesson(grown) == (4.0, "late")
+    # A lead learnt downwards shortened the climb; the pace is still the model's.
+    assert lead_error_minutes(captured(20.4, climb_minutes=10.0, lead_bias_minutes=-10.0)) == 4.0
+    # No model climb left to go by: the planned climb is all there is.
+    assert lead_error_minutes(captured(20.4, climb_minutes=30.0, lead_bias_minutes=30.0)) == 6.0
+
+
+def test_a_room_that_arrived_early_and_sagged_teaches_nothing():
+    # The Living room on 4 Dec 2026: within tolerance 52 minutes early, 0.4 short again at
+    # the switchpoint with the valve half open. Starting earlier does not cure that.
+    early = SWITCH - timedelta(minutes=52)
+    assert lead_lesson(captured(20.6, arrived_at=early)) == (None, "sagged")
+    assert learn_lead(48.3, lead_error_minutes(captured(20.6, arrived_at=early)), 0.5) == 48.3
+    # Never there before the switchpoint: late, as before.
+    assert lead_lesson(captured(20.6)) == (8.0, "late")
+    assert lead_lesson(captured(20.6, arrived_at=SWITCH + timedelta(minutes=20))) == (8.0, "late")
+
+
+def test_a_room_on_its_goal_long_before_the_switchpoint_started_too_early():
+    at = lambda minutes: SWITCH - timedelta(minutes=minutes)  # noqa: E731
+    # 42 minutes early and still on its goal: 32 minutes beyond the ten allowed.
+    assert lead_lesson(captured(20.8, arrived_at=at(42))) == (-32.0, "early")
+    # Up to ten minutes early is on time.
+    assert lead_lesson(captured(20.8, arrived_at=at(10))) == (0.0, "on_time")
+    assert lead_lesson(captured(20.8, arrived_at=at(4))) == (0.0, "on_time")
+    # A room that began inside the tolerance "arrived" at once: that times nothing.
+    assert lead_lesson(captured(20.9, start_temp=20.8, arrived_at=at(60))) == (0.0, "on_time")
+    # Over its goal at the switchpoint is the overshoot's lesson, as it always was.
+    assert lead_lesson(captured(21.5, arrived_at=at(42))) == (-10.0, "over")
+
+
+def test_an_early_arrival_only_takes_back_lead_that_was_learnt():
+    assert learn_lead(55.2, -32.0, 0.5, "early") == 39.2
+    # Not past the model's own plan, however early the room was...
+    assert learn_lead(7.5, -32.0, 0.5, "early") == 0.0
+    # ...and a start already later than the plan is left where it is.
+    assert learn_lead(-6.5, -32.0, 0.5, "early") == -6.5
+    assert learn_lead(0.0, -32.0, 0.5, "early") == 0.0
+    # An overshoot at the switchpoint still can move it later than the plan.
+    assert learn_lead(7.5, -32.0, 0.5, "over") == -8.5
 
 
 def test_the_switchpoint_temperature_is_interpolated_between_two_reports_around_it():
@@ -251,7 +306,8 @@ def test_the_learnt_lead_and_the_switch_temperature_round_trip():
     done = reports((11, 20.95), base=again)
     stored = PreheatPlan.from_dict(json.loads(json.dumps(done.to_dict())))
     assert stored.capture == done.capture and stored.switch_temp == 20.4
-    assert lead_error_minutes(stored) == 12.0
+    # 0.6 short at the plan's own pace: 60 minutes of climb less the 6 learnt, over 3 K.
+    assert lead_error_minutes(stored) == 10.8
     cut = PreheatPlan.from_dict(json.loads(json.dumps(plan(interrupted=True).to_dict())))
     assert cut.interrupted and not PreheatPlan.from_dict(plan().to_dict()).interrupted
 
