@@ -44,7 +44,7 @@ from .preheat import (
     charge_length,
     dhw_wait_deadline,
     finalise_capture,
-    lead_error_minutes,
+    lead_lesson,
     learn_lead,
     next_dhw_on,
     note_report,
@@ -977,14 +977,14 @@ class Optimum:
         """
         gain = self.pcfg.get("arrival_gain") or 0.0
         finished = finalise_capture(plan)
-        error = lead_error_minutes(finished)
+        error, lesson = lead_lesson(finished, self._tolerance())
         key = self._lead_key(room_id, plan.switch_at)
         scored = f"{room_id}|{plan.key}"
         before = float(self.lead_bias.get(key, 0.0))
         after = before
         if scored not in self.scored_keys:
             if self.preheat_mode == "active":
-                after = learn_lead(before, error, gain)
+                after = learn_lead(before, error, gain, lesson)
             self.scored_keys = [*self.scored_keys, scored][-MAX_SCORED_KEYS:]
             self._dirty = True
         if after != before:
@@ -994,6 +994,7 @@ class Optimum:
             "capture": finished.capture,
             "interrupted": plan.interrupted,
             "lead_error_minutes": error,
+            "lead_lesson": lesson,
             "lead_bias_minutes": after,
         }
 

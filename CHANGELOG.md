@@ -2,6 +2,20 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.36.2 - a warm-up that arrives early no longer learns to start even earlier
+
+- **Fix: the arrival learning looks at when the room arrived, not only at the switchpoint.** After each warm-up the learning adjusts that room's extra lead for that time of day. It judged only the temperature at the switchpoint, so a room that was within tolerance of its goal 40 minutes early and then sat 0.3 K under it was scored "short, start earlier". Starting earlier cannot close that gap, so the lead grew until it met its 60-minute limit. Now:
+  - a room that arrived before the switchpoint and is short again at it (`sagged`) teaches nothing: that is the room not being held, which no start time cures;
+  - a room that never arrived before the switchpoint (`late`) still learns to start earlier, as before;
+  - a room on its goal at the switchpoint that got there more than 10 minutes before it (`early`) takes back learnt lead, the minutes beyond those 10. This only ever undoes extra lead: it never moves a start to later than the model's own plan, so mild days cannot make a room late in a cold spell. An overshoot at the switchpoint (`over`) still can, as before.
+- **One line for "arrived".** A room counted as arrived within the comfort tolerance (0.3 K) of its goal but was held to 0.2 K at the switchpoint. Both now use the comfort tolerance.
+- **The shortfall is turned into minutes at the model's pace, without the learnt lead in it.** The planned climb includes the learnt lead, so the same 0.3 K shortfall counted for more minutes the longer the lead had already grown (24 minutes instead of about 6 for the Living room on 4 Dec).
+- **A room exactly on the line is on the line.** `20.6 - 20.4` is `0.2000000000000028` in floating point and was treated as outside 0.2 K; the shortfall is now rounded before it is compared.
+- The journal's `scored` event carries `lead_lesson` (`late`, `over`, `early`, `on_time`, `sagged`, `unusable`) beside `lead_error_minutes`.
+- Why: between 26 Nov and 4 Dec the Living room's 16:00 lead went 24 (set by hand) → 34.9 → 41.4 → 48.3 → 60.0 while the room arrived 32, 5 and 52 minutes early; the Spare room's 07:00 lead went 11.2 → 55.2 while it arrived 42 to 52 minutes early for a 0.5 K rise. Replayed over the 40 warm-ups scored on 1-6 Dec, every increase that followed an early arrival becomes a take-back or nothing; the six warm-ups that really were late still add lead, 1 to 6 minutes each.
+- Not fixed here: the Living room sitting about 0.3 K under its goal between the end of the warm-up push and the switchpoint. That is a holding question, not a timing one.
+- Leads already learnt are not changed by the update; set them with `set_preheat_lead`.
+
 ## 0.36.1 - a door or window opened for a moment no longer sets a room back
 
 - **Fix: the close delay now only follows a setback that started.** A room goes to its window setpoint once an outside door or window has been open for the open delay (5 minutes), and stays there for the close delay (15 minutes) after it shuts. Until now the close delay started whenever the contact was seen open by a room check and then closed, however short the opening: a door opened for a few seconds put the room at 10 °C for 15 minutes. Now an opening shorter than the open delay changes nothing; the room carries on as before. The same applies in shadow, where the room's reason and `would_write` no longer report a setback after a short opening.

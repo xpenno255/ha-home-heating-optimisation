@@ -407,6 +407,7 @@ async def test_the_switchpoint_reading_comes_from_the_reports_around_it_and_is_l
     assert error > 0 and learnt > 0 and bias(optimum) == learnt
     last = optimum.preheat_last["study"]
     assert last["capture"]["method"] == "interpolated" and last["lead_error_minutes"] == error
+    assert last["lead_lesson"] == "late"
     assert last["outcome"] != "interrupted" and not last["interrupted"]
     assert f"study|{plan.key}" in optimum.scored_keys and "study" not in optimum.finishing
     room = hass.states.get(SENSOR).attributes["rooms"]["study"]
