@@ -741,6 +741,43 @@ class Optimum:
         entity = (self.heating.config.get("dhw_cutoff") or {}).get("cloud_entity")
         return next_dhw_on(self.hass.states.get(entity)) if entity else None
 
+    def update_goal(self, room_id, now, switch_at, next_sp, goal, current_sp=None):
+        """Follow a changed comfort requirement without restarting the warm-up."""
+        plan = self.plans.get(room_id)
+        if plan is None or now >= plan.switch_at or switch_at is None or next_sp is None:
+            return
+        if plan.switch_at != switch_at or (current_sp is not None and next_sp <= current_sp):
+            # A moved or removed rise no longer owns any room or boiler assistance.
+            del self.plans[room_id]
+            self.waiting_plans.pop(room_id, None)
+            self._preheat_event(
+                "cancelled", room_id, {**self._plan_data(plan), "outcome": "schedule_changed"}
+            )
+            self._save_soon()
+            return
+        if goal is None:
+            return
+        goal = next_sp + min(OFFSET_MAX, max(OFFSET_MIN, goal - next_sp))
+        # Ignore small weather/model adjustments. A schedule edit always matters.
+        if next_sp == plan.schedule_target and abs(goal - plan.goal) < DEFAULT_TOLERANCE - 1e-9:
+            return
+        original = plan.original_goal
+        if plan.started and original is None:
+            original = plan.goal
+        revised = replace(
+            plan,
+            goal=goal,
+            schedule_target=next_sp,
+            original_goal=original,
+            arrived_at=None,
+            peak_temp=None,
+        )
+        self.plans[room_id] = revised
+        self._dirty = True
+        if plan.started:
+            self._preheat_event("target_changed", room_id, self._plan_data(revised))
+            self._save_soon()
+
     def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, view):
         """Keep the room's plan for this switchpoint current until it has started."""
         if self.preheat_mode == "off":
@@ -748,7 +785,8 @@ class Optimum:
         key = int(switch_at.timestamp())
         old = self.plans.get(room_id)
         if old is not None and old.started and now < old.switch_at:
-            return  # already warming: the plan no longer moves
+            self.update_goal(room_id, now, switch_at, next_sp, goal)
+            return
         if pred.heating_minutes <= 0:
             if old is not None and old.key == key:
                 del self.plans[room_id]
@@ -1008,6 +1046,7 @@ class Optimum:
             "dhw_wait_minutes": plan.dhw_wait_minutes,
             "schedule_target": plan.schedule_target,
             "goal": plan.goal,
+            "original_goal": plan.original_goal,
             "start_temperature": plan.start_temp,
             "planned_minutes": plan.planned_minutes,
             "delay_minutes": plan.delay_minutes,
@@ -1060,6 +1099,7 @@ class Optimum:
                 "planned_start": _iso(plan.start_at) if plan else None,
                 "warm_by": _iso(plan.switch_at) if plan else None,
                 "goal": plan.goal if plan else None,
+                "original_goal": plan.original_goal if plan else None,
                 "started": plan.started if plan else False,
                 "dhw_wait_minutes": plan.dhw_wait_minutes if plan else None,
                 "on_plan_k": view.get("on_plan_k") if plan else None,
@@ -1084,6 +1124,7 @@ class Optimum:
                 "last_outcome": last.get("outcome"),
                 "last_capture": last.get("capture"),
                 "last_lead_error_minutes": last.get("lead_error_minutes"),
+                "last_lead_lesson": last.get("lead_lesson"),
                 "last_lead_bias_minutes": last.get("lead_bias_minutes"),
                 "last_arrival_minutes_vs_switch": last.get("arrival_minutes_vs_switch"),
                 "last_overshoot_k": last.get("overshoot_k"),

@@ -8,6 +8,7 @@ from custom_components.home_heating_optimisation.analytics.analyzer import compu
 from custom_components.home_heating_optimisation.analytics.backfill import reconstruct
 from custom_components.home_heating_optimisation.analytics.store import (
     HistoryStore,
+    merge_samples,
     pack_history,
     source_signature,
     unpack_history,
@@ -85,7 +86,7 @@ async def test_context_separated_compressed_and_legacy_migrated(hass, config):
     original = deepcopy(points)
     store = HistoryStore(hass, "compact")
     await store.load(source_signature(config, "°C"))
-    store.merge(points)
+    await store.merge(points)
     assert all("intent" not in p for p in store.observations)
     assert store.decision_context
     await store.save()
@@ -179,3 +180,43 @@ def test_replay_sampling_stays_identical_when_reload_time_moves(config):
     b = {p["time"]: p for p in second if lower <= p["time"] <= upper}
     assert a == b
     assert len(a) < 200
+
+
+def test_overlapping_live_and_recorder_history_preserves_short_edges_and_gaps(config):
+    points, _ = reconstruct(states(), BASE, BASE + timedelta(minutes=10), config, "°C")
+    point = points[0]
+    echo = {**point, "time": point["time"] + 0.025}
+    assert merge_samples(points, [echo]) == [echo, *points[1:]]
+    # Also repair an existing store containing both timestamps after a previous reload.
+    assert merge_samples(points, [point, echo]) == [echo, *points[1:]]
+    for key, value in (
+        ("temperature", 17),
+        ("target", 19),
+        ("active", False),
+        ("demand", 0.1),
+        ("temperature_updated", point["time"] + 0.025),
+    ):
+        edge = deepcopy(echo)
+        edge["zones"]["study"][key] = value
+        assert len(merge_samples(points, [edge])) == len(points) + 1
+    assert len(merge_samples(points, [{**echo, "zones": {}}])) == len(points) + 1
+    assert (
+        len(merge_samples(points, [{**echo, "context": {"dhw_active": True}}])) == len(points) + 1
+    )
+    assert len(merge_samples(points, [{**echo, "time": point["time"] + 2}])) == len(points) + 1
+
+
+async def test_live_updates_during_backfill_survive_merge(hass, config):
+    points, _ = reconstruct(states(), BASE, BASE + timedelta(minutes=10), config, "°C")
+    store = HistoryStore(hass, "merge")
+    store.append(points[0])
+    original = hass.async_add_executor_job
+
+    async def capture(job, *args):
+        store.append({**points[-1], "time": points[-1]["time"] + 60})
+        return await original(job, *args)
+
+    with patch.object(hass, "async_add_executor_job", capture):
+        await store.merge(points)
+    assert len(store.observations) == len(points) + 1
+    assert store.observations[-1]["time"] == points[-1]["time"] + 60

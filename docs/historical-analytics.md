@@ -78,7 +78,10 @@ it contains household history and notes. Downloadable diagnostics contain counts
 and quality only. Notes are not published in entity attributes or copied into
 Recorder by the integration; service calls can still appear in HA traces/events.
 
-Current history is limited to 15 days plus a boundary observation and 50,000 points.
+Current history is limited to 15 days plus a boundary observation and 70,000 points.
+When Recorder backfill overlaps the live timeline, adjacent equivalent samples
+within one second of one another share a single entry. Changes in room readings,
+targets, demand, activity and temperature report times remain separate.
 Controller context has a separate limit of 4,321 five-minute samples, roughly 15
 days, and is not duplicated in every measurement record.
 If the point cap is reached, oldest points are dropped and `history_truncated` is

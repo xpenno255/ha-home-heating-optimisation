@@ -31,7 +31,7 @@ CONTROL_STATES = ("active", "preheat")
 # Morning arrival: a rise in a room's scheduled comfort target of at least this much.
 ARRIVAL_STEP_K = 0.3
 ARRIVAL_WATCH_MINUTES = 180.0
-MAX_ARRIVALS = 4
+MAX_ARRIVALS = 12
 # Black globe: felt (operative) temperature sits this share of the air-to-globe gap below
 # the air temperature. For a small globe the share is 0.7-0.95; 0.8 is used throughout.
 GLOBE_FACTOR = 0.8
@@ -91,6 +91,7 @@ def _blank_room(name=None) -> dict:
         "offset_sum": 0.0,
         "offset_minutes": 0.0,
         "arrivals": [],
+        "setback_recoveries": [],
     }
 
 
@@ -188,11 +189,22 @@ def add_away(day: dict, minutes: float, setback_k) -> None:
     day["away_k_minutes"] = day.get("away_k_minutes", 0.0) + minutes * setback_k
 
 
-def note_arrival(day: dict, room_id: str, name, *, at: str, ts: float, step_k, error_k) -> None:
+def note_arrival(
+    day: dict,
+    room_id: str,
+    name,
+    *,
+    at: str,
+    ts: float,
+    step_k,
+    error_k,
+    air_goal=None,
+    setback=False,
+) -> None:
     """A room's scheduled target just rose: record how far the room was from its new air
     target at that moment. Zero minutes when it was already there."""
     step_k, error_k = _num(step_k), _num(error_k)
-    arrivals = _room(day, room_id, name)["arrivals"]
+    arrivals = _room(day, room_id, name)["setback_recoveries" if setback else "arrivals"]
     if step_k is None or error_k is None or len(arrivals) >= MAX_ARRIVALS:
         return
     arrivals.append(
@@ -201,20 +213,34 @@ def note_arrival(day: dict, room_id: str, name, *, at: str, ts: float, step_k, e
             "ts": ts,
             "step_k": round(step_k, 2),
             "error_k": round(error_k, 2),
+            "air_goal": air_goal,
             "minutes": 0 if error_k >= -TOLERANCE_K - 1e-9 else None,
         }
     )
 
 
-def progress_arrivals(day: dict, room_id: str, *, ts: float, error_k) -> None:
-    """Close any open arrival once the room is within the on-target band."""
-    error_k = _num(error_k)
+def progress_arrivals(
+    day: dict, room_id: str, *, ts: float, error_k, air=None, target_changed=False
+) -> None:
+    """Measure against the original air goal until another period supersedes it."""
     room = day["rooms"].get(room_id)
-    if room is None or error_k is None or error_k < -TOLERANCE_K - 1e-9:
+    if room is None:
         return
-    for arrival in room["arrivals"]:
+    for arrival in (*room["arrivals"], *room["setback_recoveries"]):
         waited = (ts - arrival["ts"]) / 60
-        if arrival["minutes"] is None and 0 <= waited <= ARRIVAL_WATCH_MINUTES:
+        if (
+            arrival["minutes"] is not None
+            or arrival.get("target_changed")
+            or not 0 <= waited <= ARRIVAL_WATCH_MINUTES
+        ):
+            continue
+        if target_changed:
+            arrival["target_changed"] = True
+            continue
+        error = _num(error_k)
+        if (goal := arrival.get("air_goal")) is not None:
+            error = air - goal if air is not None else None
+        if error is not None and error >= -TOLERANCE_K - 1e-9:
             arrival["minutes"] = round(waited)
 
 
@@ -337,18 +363,8 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
             "held_minutes": round(r["held"]),
             "writes": r["writes"],
             "applied_correction_k": _ratio(r["offset_sum"], r["offset_minutes"], 2),
-            # Each rise in the scheduled target: how far under the room was at that
-            # moment, and minutes until it was within the on-target band (None: not
-            # within three hours).
-            "arrivals": [
-                {
-                    "at": a["at"],
-                    "step_k": a["step_k"],
-                    "error_k": a["error_k"],
-                    "minutes_to_target": a["minutes"],
-                }
-                for a in r["arrivals"]
-            ],
+            "arrivals": _arrivals(r["arrivals"]),
+            "setback_recoveries": _arrivals(r["setback_recoveries"]),
         }
     globe = {}
     for part, g in day.get("globe", {}).items():
@@ -407,6 +423,23 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
     }
 
 
+def _arrivals(entries):
+    return [
+        {
+            "at": a["at"],
+            "step_k": a["step_k"],
+            "error_k": a["error_k"],
+            "minutes_to_target": a["minutes"],
+            **(
+                {"air_goal": a["air_goal"], "target_changed": a.get("target_changed", False)}
+                if a.get("air_goal") is not None
+                else {}
+            ),
+        }
+        for a in entries
+    ]
+
+
 def restore_day(stored) -> dict | None:
     """A stored part-day, with anything a newer version added filled in; None if unusable."""
     if not (
@@ -423,7 +456,8 @@ def restore_day(stored) -> dict | None:
         if not isinstance(room, dict):
             return None
         rooms[room_id] = {**_blank_room(), **room}
-        if not isinstance(rooms[room_id]["arrivals"], list):
-            rooms[room_id]["arrivals"] = []
+        for key in ("arrivals", "setback_recoveries"):
+            if not isinstance(rooms[room_id][key], list):
+                rooms[room_id][key] = []
     day["rooms"] = rooms
     return day

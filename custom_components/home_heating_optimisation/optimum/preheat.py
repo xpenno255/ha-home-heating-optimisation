@@ -42,8 +42,8 @@ def _slot_in(raw):
 class PreheatPlan:
     """One room's planned warm-up to one upward switchpoint.
 
-    ``started`` is the latch: once the pre-heat has begun the plan stops moving, so a
-    room that warms faster or slower than planned is neither released nor re-timed.
+    The start time stays fixed once warming begins. A material change in comfort
+    requirement revises the goal and excludes the episode from lead learning.
     """
 
     room_id: str
@@ -84,6 +84,8 @@ class PreheatPlan:
     dhw_held: bool = False
     # Minutes of lead added (or, negative, taken off) from earlier arrivals at this time.
     lead_bias_minutes: float = 0.0
+    # A changed goal still needs heat, but cannot teach the original start time.
+    original_goal: float | None = None
 
     @property
     def begin(self):
@@ -113,6 +115,7 @@ class PreheatPlan:
             "switch_ts": self.switch_at.timestamp(),
             "schedule_target": self.schedule_target,
             "goal": self.goal,
+            "original_goal": self.original_goal,
             "start_temp": self.start_temp,
             "delay_minutes": self.delay_minutes,
             "climb_minutes": self.climb_minutes,
@@ -145,6 +148,7 @@ class PreheatPlan:
             switch_at=_at(raw["switch_ts"]),
             schedule_target=float(raw["schedule_target"]),
             goal=float(raw["goal"]),
+            original_goal=raw.get("original_goal"),
             start_temp=float(raw["start_temp"]),
             delay_minutes=float(raw["delay_minutes"]),
             climb_minutes=float(raw["climb_minutes"]),
@@ -313,12 +317,15 @@ def lead_lesson(plan, tolerance=ARRIVAL_TOLERANCE_K) -> tuple[float | None, str]
       room not being held, which no start time cures, so nothing is learnt: learning
       "earlier" from it only lengthens the wait at the same shortfall, and learning
       "later" would cost a room that is slow in cold weather.
+    - ``target_changed``: the room warmed towards more than one goal.
     - ``unusable``: no captured reading, an interrupted pre-heat, a plan that never
       started or was held back by hot water, or a room that had no climb to make.
 
     The pace is the plan's climb without the learnt lead (``climb_minutes`` carries it):
     with it, the same shortfall counted for more minutes the longer the lead had grown.
     """
+    if plan.original_goal is not None:
+        return None, "target_changed"
     if plan.interrupted or not plan.capture or plan.capture.get("method") is None:
         return None, "unusable"
     if not plan.started or plan.switch_temp is None or held_back(plan):
@@ -387,7 +394,7 @@ class PreheatRoom:
     # At its goal less tolerance and the room's coast-up: heat already stored in the
     # radiators will carry it the rest of the way, so it asks for no more.
     done: bool = False
-    coast_up_k: float = 0.3
+    coast_up_k: float = 0.0
     # Rated radiator output, kW: its say over the flow temperature (None: full say).
     output_kw: float | None = None
 

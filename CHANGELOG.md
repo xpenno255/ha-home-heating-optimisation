@@ -2,6 +2,13 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.38.0 - preheat goal changes, residual warming and history
+
+- A running warm-up follows schedule edits and air goal changes of at least 0.3 K. It keeps its start time, resets the arrival and peak, and records the original goal. A changed goal teaches nothing about the start time. A moved or cancelled rise releases the old plan.
+- Rooms get no allowance for residual warming until the model has three observations. This also applies to previously stored fits with too few observations. After three observations the median still applies.
+- Scheduled rises and recoveries from setbacks have separate lists of up to twelve per room each day. Each attempt tracks the air goal it started with. A superseding target marks an open attempt as changed, so a lower goal cannot make it appear successful. Completed historical days keep their original data.
+- Equivalent Recorder and live samples within one second are combined during backfill. Active history holds up to 70,000 observations and the journal holds up to 32,000 events. Archive limits are unchanged.
+
 ## 0.37.0 - sensor watch: a room sensor that goes silent hands over to the thermostat, and you are told
 
 - **A silent sensor is no longer believed.** A room is controlled from the air sensor chosen for it. Until now the thermostat's own reading stood in only when that sensor was *unavailable*. A sensor whose battery has died usually keeps its last value in Home Assistant, often for hours, and the room was held to a frozen number. Now a sensor that has given no sign of life for 3 hours (no change in its temperature or in another of its measurements such as humidity, and no radio contact time) is treated the same way, and is taken back the moment it reports again. The limit is yours to set, and the watch can be switched off: new options step **Room sensor watch**.

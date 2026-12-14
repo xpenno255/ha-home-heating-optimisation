@@ -121,7 +121,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
             points, truncated, self.backfill_status = await async_backfill(
                 self.hass, self.config, now - timedelta(days=15), now
             )
-            self.store.merge(points)
+            await self.store.merge(points)
             self.store.truncated |= truncated
         except Exception:
             self.backfill_status = "failed"

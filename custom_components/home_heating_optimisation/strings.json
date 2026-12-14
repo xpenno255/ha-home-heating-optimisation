@@ -51,7 +51,7 @@
           "survey_directory": "Directory containing house.yaml and rooms/*.yaml, relative to your Home Assistant config directory or an absolute path inside it. Files are read only.",
           "history_state_policy": "Recorded state availability holds unchanged available values during clean Recorder runs. Recent-change coverage is reported separately; it does not prove physical sample freshness. Choose recent changes for the previous conservative expiry policy.",
           "journal_enabled": "Record controller decisions, commands, readbacks, manual changes and notes as private events. Counts and status only appear in diagnostics.",
-          "journal_level": "Standard skips routine repeats: the boiler's unchanged once-a-minute re-assertion and repeats of a room write that stays blocked. Debug records every event and fills the 20,000-event journal within a few days."
+          "journal_level": "Standard skips routine repeats: the boiler's unchanged once-a-minute re-assertion and repeats of a room write that stays blocked. Debug records every event and fills the 32,000-event journal within a few days."
         }
       },
       "survey_rooms": {
@@ -137,7 +137,7 @@
           "survey_directory": "Directory containing house.yaml and rooms/*.yaml, relative to your Home Assistant config directory or an absolute path inside it. Files are read only.",
           "history_state_policy": "Recorded state availability holds unchanged available values during clean Recorder runs. Recent-change coverage is reported separately; it does not prove physical sample freshness. Choose recent changes for the previous conservative expiry policy.",
           "journal_enabled": "Record controller decisions, commands, readbacks, manual changes and notes as private events. Counts and status only appear in diagnostics.",
-          "journal_level": "Standard skips routine repeats: the boiler's unchanged once-a-minute re-assertion and repeats of a room write that stays blocked. Debug records every event and fills the 20,000-event journal within a few days."
+          "journal_level": "Standard skips routine repeats: the boiler's unchanged once-a-minute re-assertion and repeats of a room write that stays blocked. Debug records every event and fills the 32,000-event journal within a few days."
         }
       },
       "survey_rooms": {

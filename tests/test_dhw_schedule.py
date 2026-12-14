@@ -456,6 +456,9 @@ async def test_options_flow_validates_and_rearms(hass, config, sources):
     assert (await submit({"enabled": False, "normal_target": 50, "high_target": 60}))[
         "type"
     ] == "create_entry"
+    # Wait for the final options reload before tearing down its interval listeners.
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 def test_policy_window_consumption_and_dst():

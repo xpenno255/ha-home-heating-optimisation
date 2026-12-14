@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
-from .const import MAX_ADJUSTMENTS, MAX_ARCHIVED_SESSIONS, MAX_IMPORTED_ERAS, MAX_POINTS
+from .const import MAX_ADJUSTMENTS, MAX_ARCHIVED_SESSIONS, MAX_IMPORTED_ERAS
+from .const import MAX_ARCHIVE_POINTS as MAX_POINTS
 from .store import finite, validate_point
 
 LOGGER = logging.getLogger(__name__)

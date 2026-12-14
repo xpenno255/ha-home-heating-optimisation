@@ -73,6 +73,7 @@ class Scorecard:
         self.globe_entity = card.get("globe_entity") or None
         self.globe_room = card.get("globe_room") or None
         self._last_target: dict = {}
+        self._last_effective: dict = {}
 
     async def initialise(self):
         data = await self.store.async_load()
@@ -213,15 +214,28 @@ class Scorecard:
 
     def _arrival(self, day, now, room_id, name, d):
         """Note a rise in the room's scheduled target, and close open ones on arrival."""
-        previous, target = self._last_target.get(room_id), d.target_ot
-        self._last_target[room_id] = target
-        if d.air_temp is None or d.air_setpoint is None:
+        previous, target = self._last_target.get(room_id), d.schedule_setpoint
+        effective = self._last_effective.get(room_id)
+        if target is None or d.target_ot is None:
             return
-        error = d.air_temp - d.air_setpoint
+        self._last_target[room_id] = target
+        self._last_effective[room_id] = d.target_ot
+        step = target - previous if previous is not None else 0.0
+        change = d.target_ot - effective if effective is not None else 0.0
+        valid = d.air_temp is not None and d.air_setpoint is not None
+        error = d.air_temp - d.air_setpoint if valid else None
+        progress_arrivals(
+            day,
+            room_id,
+            ts=now.timestamp(),
+            error_k=error,
+            air=d.air_temp,
+            target_changed=step != 0 or abs(change) >= ARRIVAL_STEP_K - 1e-9,
+        )
+        setback = step == 0 and change >= ARRIVAL_STEP_K - 1e-9
         if (
-            previous is not None
-            and target is not None
-            and target - previous >= ARRIVAL_STEP_K - 1e-9
+            valid
+            and (step >= ARRIVAL_STEP_K - 1e-9 or setback)
             and d.state in CONTROL_STATES
             and d.time_window_active
         ):
@@ -231,10 +245,11 @@ class Scorecard:
                 name,
                 at=dt_util.as_local(now).strftime("%H:%M"),
                 ts=now.timestamp(),
-                step_k=target - previous,
+                step_k=change if setback else step,
                 error_k=error,
+                air_goal=d.air_setpoint,
+                setback=setback,
             )
-        progress_arrivals(day, room_id, ts=now.timestamp(), error_k=error)
 
     def _globe(self, day, now, minutes, bdata):
         if not self.globe_entity or not self.globe_room:
@@ -357,8 +372,9 @@ class Scorecard:
                 "globe": self.globe_entity,
                 "globe_room": self.globe_room,
                 "globe_factor": GLOBE_FACTOR,
-                "arrivals": "each rise in a room's scheduled target: how far under its air "
-                "target the room was at that moment, and minutes until within the band",
+                "arrivals": "Scheduled rises and setback recoveries are tracked separately "
+                "against their original air goals for up to 180 minutes. A changed target "
+                "ends an open attempt without crediting a recovery.",
             },
             "today": self.today(),
             "days": self.days[-days:],
