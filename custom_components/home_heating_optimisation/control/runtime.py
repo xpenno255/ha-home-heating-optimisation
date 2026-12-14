@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN
 from ..dhw.policy import dhw_config, usable
+from ..optimum.learning import DEFAULT_COAST_UP_K
 from ..optimum.preheat import PreheatRoom
 from ..optimum.preheat_policy import preheat_config
 from .away import AwayTracker, away_config
@@ -219,7 +220,9 @@ class Controls:
                 state_reader=self.heating.telemetry.get,
                 write_guard=lambda rid=room_id: self.can_write(rid),
                 journal=getattr(self.heating, "journal", None),
-                preheat_hint=lambda now, rid=room_id: self.preheat_hint(rid, now),
+                preheat_hint=lambda now, zone, goal, rid=room_id: self.preheat_hint(
+                    rid, now, zone, goal
+                ),
                 preheat_push_hint=lambda rid=room_id: self.preheat_push(rid),
                 overdrive_settings=lambda: warmup_config(self.heating.config),
                 away_setback=self.away_setback,
@@ -717,7 +720,7 @@ class Controls:
             return 0.0
         return overdrive_k(limit, room.goal - room.air_temp)
 
-    def preheat_hint(self, room_id, now=None):
+    def preheat_hint(self, room_id, now=None, zone=None, goal=None):
         """``(mode, plan)`` for a room: the optimum planner's pre-heat, resolved lazily.
 
         The planner is created after the controls, so it is looked up on every call. Plan is
@@ -727,6 +730,17 @@ class Controls:
         mode = getattr(optimum, "preheat_mode", "off")
         if optimum is None or mode == "off":
             return "off", None
+        if zone is not None:
+            optimum.update_goal(
+                room_id,
+                now,
+                zone.next_switchpoint_at,
+                zone.next_switchpoint_setpoint,
+                goal,
+                zone.schedule_setpoint,
+            )
+            if goal is None:
+                return mode, None
         return mode, optimum.preheat(room_id, now)
 
     def preheat_rooms(self, now=None):
@@ -748,7 +762,7 @@ class Controls:
         air = c.data.air_temp if c.data else None
         expected = plan.expected_at(now)
         fit = getattr(optimum, "fits", {}).get(room_id)
-        coast = fit.coast_up_k if fit else 0.3
+        coast = fit.coast_up_k if fit else DEFAULT_COAST_UP_K
         tolerance = optimum._tolerance()
         return PreheatRoom(
             room_id=room_id,
@@ -761,7 +775,7 @@ class Controls:
             started_at=plan.begin,
             switch_at=plan.switch_at,
             planned_minutes=plan.planned_minutes,
-            done=air is not None and air >= plan.goal - tolerance - coast,
+            done=air is not None and round(plan.goal - air, 4) <= tolerance + coast,
             coast_up_k=coast,
             output_kw=(
                 c.data.installed_output_dt50_w / 1000

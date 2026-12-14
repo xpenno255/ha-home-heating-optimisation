@@ -2,7 +2,7 @@
 
 SCHEMA_VERSION = 1
 STORE_NAME = "journal"
-MAX_EVENTS = 20000
+MAX_EVENTS = 32_000
 RETENTION_SECONDS = 30 * 86400
 SAVE_DELAY_SECONDS = 30
 # A failed save is retried with doubling delays from SAVE_DELAY_SECONDS up to this

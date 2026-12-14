@@ -378,7 +378,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._state_reader = state_reader or hass.states.get
         self._write_guard = write_guard or (lambda: False)
         # ``(now) -> (mode, plan)``: the planner's pre-heat for this room (see Optimum.preheat).
-        self._preheat_hint = preheat_hint or (lambda _now: ("off", None))
+        self._preheat_hint = preheat_hint or (lambda _now, _zone, _goal: ("off", None))
         # ``() -> K``: the pre-heat push while this room pre-heats behind its plan (else 0).
         self._preheat_push_hint = preheat_push_hint or (lambda: 0.0)
         # ``() -> dict``: warm-up settings with the overdrive limit, strength and period.
@@ -1545,14 +1545,14 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
 
     def _preheat_now(self, now, zone, goal):
         """``(mode, True)`` when the planner says this room should be warming right now."""
-        if goal is None or zone.next_switchpoint_at is None or zone.next_switchpoint_at <= now:
+        if zone.next_switchpoint_at is None or zone.next_switchpoint_at <= now:
             return "off", False
         try:
-            mode, plan = self._preheat_hint(now)
+            mode, plan = self._preheat_hint(now, zone, goal)
         except Exception:  # noqa: BLE001 - the planner must never break the room cycle
             _LOGGER.debug("OT %s: pre-heat hint failed", self.room_name, exc_info=True)
             return "off", False
-        if mode not in ("shadow", "active") or plan is None or not plan.started:
+        if goal is None or mode not in ("shadow", "active") or plan is None or not plan.started:
             return "off", False
         if abs((plan.switch_at - zone.next_switchpoint_at).total_seconds()) > 600:
             return "off", False  # a plan for some other switchpoint

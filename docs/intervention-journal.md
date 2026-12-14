@@ -69,10 +69,9 @@ happen, so a write that is sent and reverted within a minute produces both event
   of an unchanged target (only a successful one; its failures are always kept), and
   repeats of a room write the ownership guard keeps blocking (the first block of each
   command is kept). Target changes, failures, readbacks and manual holds are always
-  recorded. A typical house records about 1,300 events a day, so the 20,000-event cap
-  covers about two weeks.
+  recorded. At 4,000 events a day the 32,000-event cap covers eight days.
 - **Debug** records every event. The boiler re-assertion alone adds about 4,300 events
-  a day, so the cap is reached in about three days.
+  a day, so this mode retains fewer days.
 
 The level is shown in the journal status sensor attributes and in diagnostics.
 
@@ -80,7 +79,7 @@ The level is shown in the journal status sensor attributes and in diagnostics.
 
 Events live in `.storage/home_heating_optimisation.<entry_id>.journal`. Saves are
 debounced: 30 seconds after the last record, on Home Assistant stop and on unload.
-The store keeps at most 20,000 events and 30 days; older events are pruned at save
+The store keeps at most 32,000 events and 30 days. Older events are pruned at save
 time and `truncated` is reported when the cap dropped events. On load the file is
 validated; an unreadable or unsupported file is preserved untouched and the journal
 runs read-only for that session (`storage_read_only`). A failed save keeps events in

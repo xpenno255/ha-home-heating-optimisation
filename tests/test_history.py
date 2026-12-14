@@ -147,7 +147,7 @@ async def test_storage_roundtrip_mapping_eras_and_live_precedence(hass, config):
     point = snapshot({}, BASE, config, "°C")
     store.append(point)
     store.adjustments.append({"time": BASE.timestamp(), "note": "Valve checked"})
-    store.merge([{**point, "zones": {}}])
+    await store.merge([{**point, "zones": {}}])
     assert store.observations == [{k: v for k, v in point.items() if k != "intent"}]
     await store.save()
     restored = HistoryStore(hass, "test")

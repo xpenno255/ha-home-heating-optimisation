@@ -12,6 +12,7 @@ from homeassistant.helpers.storage import Store
 from ..const import DOMAIN
 from .const import (
     MAX_ADJUSTMENTS,
+    MAX_ARCHIVE_POINTS,
     MAX_CONTEXT_POINTS,
     MAX_IMPORTED_ERAS,
     MAX_POINTS,
@@ -87,13 +88,15 @@ def validate_point(point):
 
 
 HISTORY_KEYS = ("observations", "decision_context", "previous_era", "imported_eras")
+MAX_HISTORY_BYTES = 512 * 1024 * 1024
 
 
 def pack_history(data):
     history = {k: data.pop(k, [] if k == "imported_eras" else None) for k in HISTORY_KEYS}
-    data["history_zlib"] = base64.b64encode(
-        zlib.compress(json.dumps(history, separators=(",", ":"), allow_nan=False).encode(), 3)
-    ).decode()
+    raw = json.dumps(history, separators=(",", ":"), allow_nan=False).encode()
+    if len(raw) > MAX_HISTORY_BYTES:
+        raise ValueError("history exceeds decompression limit")
+    data["history_zlib"] = base64.b64encode(zlib.compress(raw, 3)).decode()
     return data
 
 
@@ -101,7 +104,7 @@ def unpack_history(data):
     if "history_zlib" in data:
         decoder = zlib.decompressobj()
         raw = decoder.decompress(
-            base64.b64decode(data["history_zlib"], validate=True), 512 * 1024 * 1024
+            base64.b64decode(data["history_zlib"], validate=True), MAX_HISTORY_BYTES
         )
         if not decoder.eof or decoder.unconsumed_tail:
             raise ValueError("history exceeds decompression limit")
@@ -128,7 +131,7 @@ def validate_imported_eras(eras):
         for point in era["observations"]:
             validate_point(point)
     return [
-        {**era, "observations": era["observations"][-MAX_POINTS:]}
+        {**era, "observations": era["observations"][-MAX_ARCHIVE_POINTS:]}
         for era in eras[-MAX_IMPORTED_ERAS:]
     ]
 
@@ -142,6 +145,71 @@ def split_context(points):
             decisions.append({"time": point["time"], "intent": point["intent"]})
             last = point["time"]
     return measurements, decisions[-MAX_CONTEXT_POINTS:]
+
+
+def _same_sample(first, second):
+    """Recorder timestamps the update, live capture timestamps its callback."""
+    if first["context"] != second["context"] or first["zones"].keys() != second["zones"].keys():
+        return False
+    if first.keys() != second.keys():
+        return False
+    # Same values alone are insufficient. Preserve fresh source reports and gap edges.
+    if first.get("context_valid_until", {}).keys() != second.get("context_valid_until", {}).keys():
+        return False
+    for k, expiry in first.get("context_valid_until", {}).items():
+        other = second.get("context_valid_until", {}).get(k)
+        if other is None or abs(expiry - other) > 1:
+            return False
+    for key, zone in first["zones"].items():
+        other = second["zones"][key]
+        if any(
+            zone.get(k) != other.get(k)
+            for k in (
+                "temperature",
+                "temperature_updated",
+                "target",
+                "active",
+                "demand",
+            )
+        ):
+            return False
+        for k in (
+            "valid_until",
+            "demand_valid_until",
+            "change_valid_until",
+            "demand_change_valid_until",
+        ):
+            a, b = zone.get(k), other.get(k)
+            if a != b and (not finite(a) or not finite(b) or abs(a - b) > 1):
+                return False
+    return True
+
+
+def merge_samples(recorded, live):
+    """Collapse only adjacent, equivalent cross-source pairs, favouring live data."""
+    merged = {p["time"]: p for p in recorded}
+    recorded_times = set(merged)
+    existing = {p["time"]: p for p in live}
+    merged.update(existing)
+    out = []
+    for t in sorted(merged):
+        point = merged[t]
+        if (
+            out
+            and t - out[-1]["time"] <= 1
+            and ((t in recorded_times) != (out[-1]["time"] in recorded_times))
+            and _same_sample(out[-1], point)
+        ):
+            if t not in recorded_times:
+                out[-1] = point
+            continue
+        out.append(point)
+    return out
+
+
+def _backfill_samples(points, live):
+    observations, decisions = split_context(points)
+    return merge_samples(observations, live), decisions
 
 
 class HistoryStore:
@@ -197,7 +265,7 @@ class HistoryStore:
                 self.previous_era = data.get("previous_era")
                 if self.previous_era and "observations" in self.previous_era:
                     self.previous_era["observations"], _ = await self.hass.async_add_executor_job(
-                        split_context, self.previous_era["observations"][-MAX_POINTS:]
+                        split_context, self.previous_era["observations"][-MAX_ARCHIVE_POINTS:]
                     )
                 self.imported_eras = await self.hass.async_add_executor_job(
                     validate_imported_eras, data.get("imported_eras", [])
@@ -208,7 +276,7 @@ class HistoryStore:
                     # Retain one bounded prior era for inspection, never analyse it as current.
                     self.previous_era = {
                         "signature": self.signature,
-                        "observations": self.observations,
+                        "observations": self.observations[-MAX_ARCHIVE_POINTS:],
                     }
                 self.observations = []
                 self.decision_context = []
@@ -222,14 +290,26 @@ class HistoryStore:
             self.status = "storage_read_only"
             LOGGER.exception("Heating history could not be loaded; preserving the existing file")
 
-    def merge(self, observations):
-        observations, decisions = split_context(observations)
+    async def merge(self, observations):
+        live = list(self.observations)
+        combined, decisions = await self.hass.async_add_executor_job(
+            _backfill_samples, observations, live
+        )
+        # Capture remains live while the executor compares the two timelines.
+        cutoff = live[-1]["time"] if live else -math.inf
+        newer = [
+            p
+            for p in self.observations
+            if p["time"] > cutoff or (p["time"] == cutoff and p is not live[-1])
+        ]
+        if newer:
+            by_time = {p["time"]: p for p in combined}
+            by_time.update({p["time"]: p for p in newer})
+            combined = [by_time[t] for t in sorted(by_time)]
         contexts = {p["time"]: p for p in decisions}
         contexts.update({p["time"]: p for p in self.decision_context})
         self.decision_context = [contexts[t] for t in sorted(contexts)][-MAX_CONTEXT_POINTS:]
-        merged = {p["time"]: p for p in observations}
-        merged.update({p["time"]: p for p in self.observations})
-        self.observations = [merged[t] for t in sorted(merged)]
+        self.observations = combined
         self.limit()
 
     def append(self, point):

@@ -381,6 +381,72 @@ def scored(heating):
     return [e["data"] for e in events if e["data"]["event"] == "scored"]
 
 
+async def test_return_home_retargets_running_plan_and_skips_lead_learning(
+    hass,
+    controlled,
+    freezer,  # noqa: F811
+):
+    heating, controls, optimum, plan = await warming(hass, controlled, freezer)
+    room = controls.rooms["study"]
+    room._away_setback = lambda now: (1.0, "deep")
+    await at(hass, controls, optimum, freezer, SWITCH - 20 * MIN, air=plan.goal - 1)
+    lowered = optimum.plans["study"]
+    assert lowered.goal < plan.goal - 0.5
+    assert lowered.arrived_at is not None
+    assert lowered.original_goal == plan.goal
+    room._away_setback = lambda now: (0.0, "heading_home")
+    freezer.move_to(SWITCH - 8 * MIN)
+    await refresh(hass, controls)
+    # The controller sees the updated requirement before the five-minute planner tick.
+    revised = optimum.plans["study"]
+    assert revised.goal == room.data.preheat_setpoint
+    assert revised.started_at == plan.started_at and revised.arrived_at is None
+    assert revised.original_goal == plan.goal
+    assert type(plan).from_dict(revised.to_dict()) == revised
+    [pre] = controls.preheat_rooms()
+    assert pre.goal == revised.goal and not pre.done and pre.behind_k > 0
+    await at(hass, controls, optimum, freezer, SWITCH - MIN, air=revised.goal - 0.8)
+    await at(hass, controls, optimum, freezer, SWITCH + MIN, air=revised.goal - 0.7)
+    await at(hass, controls, optimum, freezer, SWITCH + 61 * MIN, air=revised.goal)
+    [result] = scored(heating)
+    assert result["lead_lesson"] == "target_changed"
+    assert result["lead_error_minutes"] is None and bias(optimum) == 0
+    heating.analytics = None
+
+
+async def test_preheat_coast_requires_measured_evidence(hass, controlled, freezer):  # noqa: F811
+    heating, controls, optimum, plan = await warming(hass, controlled, freezer)
+    await at(hass, controls, optimum, freezer, SWITCH - MIN, air=plan.goal - 0.5)
+    fit = optimum.fits["study"]
+    for count in (0, 1, 2, 3):
+        optimum.fits["study"] = replace(fit, coast_up_k=0.3, coast_up_samples=count)
+        [pre] = controls.preheat_rooms()
+        assert pre.done == (count == 3)
+        assert pre.coast_up_k == (0.3 if count == 3 else 0.0)
+    heating.analytics = None
+
+
+async def test_edited_rise_retargets_but_cancelled_rise_releases_assistance(
+    hass,
+    controlled,
+    freezer,  # noqa: F811
+):
+    heating, controls, optimum, plan = await warming(hass, controlled, freezer)
+    now = SWITCH - 10 * MIN
+    optimum.update_goal("study", now, SWITCH, 21, plan.goal + 0.1)
+    assert optimum.plans["study"] == plan
+    optimum.update_goal("study", now, SWITCH, 21.1, plan.goal + 0.1)
+    assert optimum.plans["study"].original_goal == plan.goal
+    freezer.move_to(now)
+    cloud(hass, 16.0, 15.0, SWITCH)
+    await refresh(hass, controls)
+    assert "study" not in optimum.plans
+    assert not controls.rooms["study"].data.preheating
+    assert controls.preheat_rooms(now) == []
+    assert not bias(optimum)
+    heating.analytics = None
+
+
 async def test_the_switchpoint_reading_comes_from_the_reports_around_it_and_is_learnt_once(
     hass,
     controlled,
@@ -1019,7 +1085,8 @@ async def test_warmups_an_hour_apart_are_each_scored_once(hass, controlled, free
     # A second warm-up, to 08:00, is under way when the first is still waiting for its score.
     second = after(first, 60)
     optimum.plans["study"] = second
-    await at(hass, controls, optimum, freezer, SWITCH + 59 * MIN)
+    # The simulated schedule must advertise the second rise while it is warming.
+    await at(hass, controls, optimum, freezer, SWITCH + 59 * MIN, switch=second.switch_at)
     assert optimum.finishing["study"].key == first.key and scored(heating) == []
     # 08:01: the second passes its switchpoint in the very cycle the first falls due.
     # The first is scored, not pushed out.
@@ -1053,11 +1120,13 @@ async def test_warmups_half_an_hour_apart_both_wait_their_hour_and_survive_a_res
     first = optimum.finishing["study"]
     second = after(first, 30)
     optimum.plans["study"] = second
-    await at(hass, controls, optimum, freezer, SWITCH + 11 * MIN, air=20.95)
-    await at(hass, controls, optimum, freezer, SWITCH + 16 * MIN)
+    await at(
+        hass, controls, optimum, freezer, SWITCH + 11 * MIN, air=20.95, switch=second.switch_at
+    )
+    await at(hass, controls, optimum, freezer, SWITCH + 16 * MIN, switch=second.switch_at)
     assert optimum.finishing["study"].capture["method"] == "interpolated"
     assert optimum.plans["study"].obs_before is None  # 07:11 is outside the 07:30 window
-    await at(hass, controls, optimum, freezer, SWITCH + 24 * MIN, air=21.0)
+    await at(hass, controls, optimum, freezer, SWITCH + 24 * MIN, air=21.0, switch=second.switch_at)
     assert optimum.plans["study"].obs_before == (SWITCH + 24 * MIN, 21.0)
     # 07:31: the second joins the first, which still has half an hour to wait.
     await at(hass, controls, optimum, freezer, SWITCH + 31 * MIN)

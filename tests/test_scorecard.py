@@ -1,11 +1,13 @@
 """Daily scorecard: pure day arithmetic and the collector wired into a running entry."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from homeassistant.data_entry_flow import InvalidData
 
 from custom_components.home_heating_optimisation.control.migration import handover
+from custom_components.home_heating_optimisation.scorecard.coordinator import Scorecard
 from custom_components.home_heating_optimisation.scorecard.core import (
     add_gas,
     add_globe,
@@ -275,9 +277,9 @@ def test_arrivals_record_how_far_under_and_how_long_to_get_there():
         {"at": "08:00", "step_k": 1.5, "error_k": -1.5, "minutes_to_target": None},
     ]
     assert row["rooms"]["hall"]["arrivals"][0]["minutes_to_target"] == 0
-    for _ in range(6):
+    for _ in range(15):
         note_arrival(day, "hall", "Hall", at="09:00", ts=t0, step_k=0.5, error_k=0.0)
-    assert len(day["rooms"]["hall"]["arrivals"]) == 4
+    assert len(day["rooms"]["hall"]["arrivals"]) == 12
 
 
 def test_globe_figures_by_part_of_day_and_applied_correction():
@@ -306,6 +308,42 @@ def test_globe_figures_by_part_of_day_and_applied_correction():
     assert finalise(empty_day("2026-11-13"))["globe"] is None
 
 
+def test_repeated_setback_releases_cannot_hide_a_scheduled_miss():
+    day = empty_day("2026-12-10")
+    card = SimpleNamespace(_last_target={}, _last_effective={})
+
+    def sample(hour, schedule, effective, air):
+        data = SimpleNamespace(
+            schedule_setpoint=schedule,
+            target_ot=effective,
+            air_setpoint=effective + 0.5,
+            air_temp=air,
+            state="active",
+            time_window_active=True,
+        )
+        now = datetime(2026, 12, 10, hour, tzinfo=timezone.utc)
+        Scorecard._arrival(card, day, now, "living", "Living", data)
+
+    for hour in range(6, 16):
+        sample(hour, 19.2, 18.2 + hour % 2, 19.0)
+    sample(16, 20.2, 20.2, 19.7)
+    sample(17, 20.2, 19.2, 19.7)
+    row = finalise(restore_day(day))["rooms"]["living"]
+    assert len(row["setback_recoveries"]) == 5
+    [miss] = row["arrivals"]
+    assert miss["error_k"] == -1.0 and miss["air_goal"] == 20.7
+    assert miss["target_changed"] and miss["minutes_to_target"] is None
+
+
+def test_air_offset_drift_cannot_award_an_early_recovery():
+    day = empty_day("2026-12-10")
+    note_arrival(day, "office", "Office", at="08:00", ts=0, step_k=0.5, error_k=-0.6, air_goal=18.7)
+    progress_arrivals(day, "office", ts=60, error_k=-0.2, air=18.3)
+    progress_arrivals(day, "office", ts=120, error_k=-0.1, air=18.4)
+    [attempt] = finalise(day)["rooms"]["office"]["arrivals"]
+    assert attempt["minutes_to_target"] == 2 and not attempt["target_changed"]
+
+
 async def test_collector_records_the_globe_and_an_arrival(hass, controlled, sources, freezer):  # noqa: F811
     await hass.config.async_set_time_zone("Europe/London")
     freezer.move_to(datetime(2026, 11, 12, 18, 0, tzinfo=timezone.utc))
@@ -321,7 +359,7 @@ async def test_collector_records_the_globe_and_an_arrival(hass, controlled, sour
     assert data.state == "active" and data.target_ot is not None
     await card.sample()
     # The scheduled target was a degree lower a minute ago.
-    card._last_target["study"] = data.target_ot - 1.0
+    card._last_target["study"] = data.schedule_setpoint - 1.0
     freezer.tick(timedelta(minutes=1))
     hass.states.async_set("sensor.globe", 17.2, {"unit_of_measurement": "°C"})
     await card.sample()

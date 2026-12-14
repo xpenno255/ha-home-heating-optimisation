@@ -45,7 +45,7 @@ HIGH_EVENTS, MEDIUM_EVENTS, HIGH_LOO_MIN = 8, 4, 15.0
 COAST_UP_AFTER_ARRIVAL_SECONDS = 90 * 60
 COAST_UP_WINDOW_SECONDS = 40 * 60
 MIN_COAST_UPS = 3
-DEFAULT_COAST_UP_K = 0.3
+DEFAULT_COAST_UP_K = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,11 @@ class RoomFit:
     # Median extra rise after demand ends at a warm-up, and how many samples it rests on.
     coast_up_k: float = DEFAULT_COAST_UP_K
     coast_up_samples: int = 0
+
+    def __post_init__(self):
+        # Older saved fits carry an assumed 0.3 K even without any observations.
+        if self.coast_up_samples < MIN_COAST_UPS:
+            object.__setattr__(self, "coast_up_k", DEFAULT_COAST_UP_K)
 
 
 def _valid(z, t):
@@ -332,7 +337,7 @@ def _rise_after(observations, index, zone):
 
 
 def coast_up(rises):
-    """``(median K, samples)``: the default (0.3 K) until there are at least 3 samples."""
+    """Credit residual warming only after three measured examples."""
     if len(rises) < MIN_COAST_UPS:
         return DEFAULT_COAST_UP_K, len(rises)
     return round(statistics.median(rises), 2), len(rises)
