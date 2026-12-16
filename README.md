@@ -146,6 +146,12 @@ A controller that cannot be read changes nothing. Eco, day off and custom are no
 The rooms card shows "Paused" while this applies, and the daily scorecard counts the hours
 (`passive_hours`).
 
+## Predictive room maintenance
+
+Turn on **Predictive maintenance enabled** for individual rooms where the temperature tends to drift down during an occupied period. It starts off and requires an overdrive limit. Use room checks at least every five minutes. With occupancy control enabled the room must be occupied. With it disabled the house must report home or visitor mode. The normal operating window and manual controls still apply.
+
+The controller checks for a sustained fall over 20 to 30 minutes. If the air is at its goal or just below it and could fall 0.2 K below goal within 20 minutes, the zone can receive a 0.3 K lift, capped by the overdrive limit. The largest of this lift, regular overdrive and active heat spreading wins. A rebound, a gap in sensor evidence, a change of air goal or an approaching switchpoint ends the forecast. The room state shows `maintenance_push_k` and its reason identifies when the forecast sets the command. The air goal and boiler settings stay unchanged.
+
 ## Rooms card
 
 The integration serves a dashboard card showing every room at once: room temperature against target (with how far off, coloured blue when cold and orange when the heating has overshot; grey when the room is only cooling to a target that was just lowered, or is held over it by heat spreading), the target sent to Evohome and the overdrive or heat-spreading lift in it, valve demand, and any planned or running pre-heat, plus outside, flow, return, burner and the away setback along the top. It loads automatically on every dashboard; add it with:

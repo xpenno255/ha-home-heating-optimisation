@@ -183,6 +183,41 @@ async def test_hot_water_charge_delays_the_start(hass, controlled, freezer):  # 
     heating.analytics = None
 
 
+async def test_repeated_boiler_gaps_advance_start_once_within_lead_limit(
+    hass,
+    controlled,
+    freezer,
+    monkeypatch,  # noqa: F811
+):
+    heating, controls, calls = await ready(hass, controlled, freezer, "shadow")
+    optimum = heating.optimum
+    original = optimum.plans["study"]
+    rows = []
+    for days in (3, 2, 1):
+        end = (SWITCH - timedelta(days=days)).timestamp()
+        rows.extend([[end - 3600, 1800, 40, 0], [end, 240, 60, 0]])
+    monkeypatch.setattr(controls.boiler, "burn_rows", lambda: rows)
+    await optimum.step()
+    plan = optimum.plans["study"]
+    assert plan.gap_lead_minutes == 10
+    assert plan.start_at == original.start_at - 10 * MIN
+    assert plan.climb_minutes == original.climb_minutes
+    assert type(plan).from_dict(plan.to_dict()) == plan
+    await optimum.step()
+    assert optimum.plans["study"] == plan and not writes(calls)
+    optimum.pcfg["max_lead_minutes"] = original.planned_minutes + 2
+    pred = optimum.latest["study"]["start"]["prediction"]
+    assert optimum._gap_lead(SWITCH, pred, 0) == 2
+    assert optimum._gap_lead(SWITCH, pred, 2) == 0
+    optimum.pcfg["max_lead_minutes"] = 240
+    assert optimum._gap_lead(SWITCH, pred, 20) == 0
+    optimum.lead_bias[optimum._lead_key("study", SWITCH)] = -3
+    await optimum.step()
+    assert optimum.plans["study"].gap_lead_minutes == 0
+    assert optimum.plans["study"].start_at == original.start_at + 3 * MIN
+    heating.analytics = None
+
+
 async def test_planned_start_moves_past_a_scheduled_charge(hass, controlled, freezer):  # noqa: F811
     hass.states.async_set(
         "water_heater.cloud",
@@ -423,6 +458,39 @@ async def test_preheat_coast_requires_measured_evidence(hass, controlled, freeze
         [pre] = controls.preheat_rooms()
         assert pre.done == (count == 3)
         assert pre.coast_up_k == (0.3 if count == 3 else 0.0)
+    heating.analytics = None
+
+
+async def test_room_checks_catch_a_short_arrival_and_hold_after_a_dip(
+    hass,
+    controlled,
+    freezer,  # noqa: F811
+):
+    heating, controls, calls = await ready(
+        hass, controlled, freezer, "active", warmup_boost={"catchup_overdrive_k": 0.5}
+    )
+    optimum = heating.optimum
+    room = controls.rooms["study"]
+    start_at = optimum.plans["study"].start_at
+    await at(hass, controls, optimum, freezer, start_at + MIN, air=17.1)
+    plan = optimum.plans["study"]
+    optimum.fits["study"] = replace(optimum.fits["study"], coast_up_k=0.3, coast_up_samples=3)
+    # Room checks only, all between planning ticks and well ahead of the trajectory.
+    for minute, short, push in [(2, 0.3, 0), (3, 0.4, 0.4), (4, 0.3, 0.3), (5, 0.2, 0)]:
+        freezer.move_to(start_at + minute * MIN)
+        climate(hass, round(plan.goal - short, 1), writes(calls)[-1])
+        await refresh(hass, controls)
+        assert room.data.preheat_push_k == push
+        [pre] = controls.preheat_rooms()
+        assert pre.done == (push == 0)
+    current = optimum.plans["study"]
+    assert current.arrived_at == start_at + 2 * MIN
+    assert current.lost_band and not current.recovering
+    events = heating.journal.events(kinds=["preheat"])
+    assert sum(e["data"]["event"] == "arrived" for e in events) == 1
+    optimum.update_goal("study", start_at + 6 * MIN, SWITCH, 21.5, plan.goal + 0.5)
+    assert not optimum.plans["study"].lost_band
+    assert optimum.plans["study"].arrived_at is None
     heating.analytics = None
 
 

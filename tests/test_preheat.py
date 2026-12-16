@@ -22,6 +22,7 @@ from custom_components.home_heating_optimisation.optimum.preheat import (
     DEFAULT_CHARGE_MINUTES,
     PreheatPlan,
     avoid_charge,
+    boiler_gap_minutes,
     charge_length,
     finalise_capture,
     lead_error_minutes,
@@ -117,6 +118,36 @@ def plan(**kw):
     )
     base.update(kw)
     return PreheatPlan(**base)
+
+
+def test_gaps_need_three_bracketed_days_and_include_continuous_burns():
+    def day(days, gap):
+        end = (SWITCH - timedelta(days=days)).timestamp()
+        return [[end - 3600, 3600 - gap * 60, 50, 0], [end, 60, 50, 0]]
+
+    rows = day(3, 22) + day(2, 18)
+    assert boiler_gap_minutes(rows, SWITCH) == 0
+    assert boiler_gap_minutes(rows + day(1, 0), SWITCH) == 18
+    assert boiler_gap_minutes(rows + day(1, 12)[:1], SWITCH) == 0
+    assert boiler_gap_minutes(rows + day(1, 50), SWITCH) == 0
+    dhw = day(1, 15)
+    dhw[0][3] = 1
+    assert boiler_gap_minutes(rows + dhw, SWITCH) == 0
+    assert boiler_gap_minutes(rows + day(0, 15), SWITCH) == 0
+
+
+def test_brief_arrival_then_drop_does_not_teach_a_later_start():
+    p = captured(20.8).observe(T0, 20.7, 0.3)
+    assert p.arrived_at == T0 and not p.lost_band
+    p = p.observe(T0 + timedelta(minutes=1), 20.6, 0.3)
+    assert p.lost_band and p.recovering
+    p = p.observe(T0 + timedelta(minutes=2), 20.7, 0.3)
+    assert p.recovering and PreheatPlan.from_dict(p.to_dict()) == p
+    p = p.observe(T0 + timedelta(minutes=3), 20.8, 0.3)
+    assert p.lost_band and not p.recovering
+    assert lead_lesson(p) == (0.0, "on_time")
+    assert lead_lesson(captured(20.6, arrived_at=T0, lost_band=True)) == (None, "sagged")
+    assert not captured(20.7, arrived_at=T0).observe(SWITCH, 20.6, 0.3).lost_band
 
 
 def test_expected_trajectory_flat_then_straight_line():

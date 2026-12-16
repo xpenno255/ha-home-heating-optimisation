@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 DOMAIN = "home_heating_optimisation"
 NAME = "Home Heating Optimisation"
-VERSION = "0.38.0"
+VERSION = "0.39.0"
 ROOMS = "rooms"
 ZONES = "zones"
 ROOM_MAX_AGE = 30 * 60
