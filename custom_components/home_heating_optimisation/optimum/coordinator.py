@@ -39,8 +39,10 @@ from .preheat import (
     LEAD_BIAS_MAX,
     LEAD_BIAS_MIN,
     MAX_CHARGES,
+    MAX_GAP_LEAD_MIN,
     PreheatPlan,
     avoid_charge,
+    boiler_gap_minutes,
     charge_length,
     dhw_wait_deadline,
     finalise_capture,
@@ -120,6 +122,7 @@ class Optimum:
         self.records = {}  # room id -> open start records
         self.stops = {}  # room id -> {switchpoint key: stop record}
         self.latest = {}  # room id -> {"start": record|None, "stop": record|None}
+        self._boiler_gaps = {}
         self.scores = []
         self.holdouts = {}
         self.outdoor_source = "current"
@@ -336,11 +339,14 @@ class Optimum:
             return None, None
         climate = self.hass.states.get(room["climate"])
         setpoint = _number(climate.attributes.get("temperature")) if climate else None
-        obs = self._observation(room_id, now)
+        return self._current_air(self._observation(room_id, now)), setpoint
+
+    @staticmethod
+    def _current_air(obs):
         age = obs["evidence_minutes"] if obs else None
         if age is None or age > MAX_SOURCE_AGE.total_seconds() / 60:
-            return None, setpoint
-        return obs["value"], setpoint
+            return None
+        return obs["value"]
 
     def _outdoor_now(self, controls):
         for c in controls.rooms.values():
@@ -419,6 +425,7 @@ class Optimum:
         outdoor_at, source = self.forecast.outdoor_function(now, current)
         self.outdoor_source = source
         self.latest = {}
+        self._boiler_gaps.clear()
         for room_id, c in controls.rooms.items():
             if c.data is None:
                 continue
@@ -771,12 +778,26 @@ class Optimum:
             original_goal=original,
             arrived_at=None,
             peak_temp=None,
+            lost_band=False,
+            recovering=False,
         )
         self.plans[room_id] = revised
         self._dirty = True
         if plan.started:
             self._preheat_event("target_changed", room_id, self._plan_data(revised))
             self._save_soon()
+
+    def _gap_lead(self, switch_at, pred, bias):
+        """Add a reserve without counting delay, margin or learned lead twice."""
+        if bias < 0:
+            return 0.0
+        if switch_at not in self._boiler_gaps:
+            boiler = self.heating.controls.boiler
+            rows = boiler.burn_rows() if boiler else []
+            self._boiler_gaps[switch_at] = boiler_gap_minutes(rows, dt_util.as_local(switch_at))
+        covered = self.cfg["margin_minutes"] + pred.delay_minutes + bias
+        extra = min(MAX_GAP_LEAD_MIN, self._boiler_gaps[switch_at] - covered)
+        return max(0.0, round(min(extra, self.max_lead_minutes - pred.lead_minutes - bias), 1))
 
     def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, view):
         """Keep the room's plan for this switchpoint current until it has started."""
@@ -796,7 +817,8 @@ class Optimum:
         # was short at the switchpoint, later for one that was over. Never past the
         # longest lead, never later than a minute before the switchpoint.
         bias = self._lead_bias(room_id, switch_at)
-        biased = pred.start_at - timedelta(minutes=bias)
+        gap_lead = self._gap_lead(switch_at, pred, bias)
+        biased = pred.start_at - timedelta(minutes=bias + gap_lead)
         biased = max(biased, switch_at - timedelta(minutes=self.max_lead_minutes))
         biased = min(biased, switch_at - timedelta(minutes=1))
         start_at, late = avoid_charge(
@@ -821,6 +843,7 @@ class Optimum:
             # the start.
             climb_minutes=max(0.0, pred.heating_minutes - pred.delay_minutes + bias),
             lead_bias_minutes=bias,
+            gap_lead_minutes=gap_lead,
             planned_minutes=max(0, round((switch_at - start_at).total_seconds() / 60)),
             late_risk_minutes=late,
             plan_factor=pred.plan_factor,
@@ -866,12 +889,7 @@ class Optimum:
 
     def _track(self, now, room_id, plan, temp, obs):
         """``plan`` with this cycle's arrival, peak and switchpoint capture taken in."""
-        updated = plan
-        if temp is not None:
-            if plan.peak_temp is None or temp > plan.peak_temp:
-                updated = replace(updated, peak_temp=temp)
-            if plan.arrived_at is None and temp >= plan.goal - self._tolerance():
-                updated = replace(updated, arrived_at=now)
+        updated = plan.observe(now, temp, self._tolerance()) if temp is not None else plan
         # Only a qualified reading is filed, and under the time its value changed: the
         # same value seen on a later tick, or written again by its integration, is the
         # same evidence, not more of it.
@@ -935,7 +953,7 @@ class Optimum:
         changed |= self._score_due(now, room_id, temp)
         return changed
 
-    def preheat(self, room_id, now=None):
+    def preheat(self, room_id, now=None, *, room_cycle=False):
         """The room's plan for its next upward switchpoint, or None when it has none.
 
         The plan is latched as ``started`` the first time this is called at or after the
@@ -980,6 +998,15 @@ class Optimum:
             self.plans[room_id] = plan
             self._preheat_event("started", room_id, self._plan_data(plan))
             self._save_soon()
+        if room_cycle and plan.started:
+            # A short visit to the band can fall between five-minute planning ticks.
+            obs = self._observation(room_id, now)
+            temp = self._current_air(obs)
+            if temp is not None and obs["qualified"]:
+                updated = self._track(now, room_id, plan, temp, obs)
+                if updated != plan:
+                    self.plans[room_id] = plan = updated
+                    self._dirty = True
         return plan
 
     @staticmethod
@@ -1055,6 +1082,8 @@ class Optimum:
             "plan_flow": self.pcfg["plan_flow"],
             "plan_factor": plan.plan_factor,
             "lead_bias_minutes": plan.lead_bias_minutes,
+            "gap_lead_minutes": plan.gap_lead_minutes,
+            "lost_band": plan.lost_band,
             "interrupted": plan.interrupted,
             "dhw_held": plan.dhw_held,
             "outcome": "planned" if not plan.started else "started",
@@ -1101,6 +1130,10 @@ class Optimum:
                 "goal": plan.goal if plan else None,
                 "original_goal": plan.original_goal if plan else None,
                 "started": plan.started if plan else False,
+                "gap_lead_minutes": plan.gap_lead_minutes if plan else None,
+                "arrived_at": _iso(plan.arrived_at) if plan else None,
+                "lost_band": plan.lost_band if plan else False,
+                "recovering": plan.recovering if plan else False,
                 "dhw_wait_minutes": plan.dhw_wait_minutes if plan else None,
                 "on_plan_k": view.get("on_plan_k") if plan else None,
                 "late_risk_minutes": plan.late_risk_minutes if plan else None,

@@ -566,7 +566,12 @@ class Controls:
             if unsub:
                 self.entry.async_on_unload(unsub)
         for scope, c in [("boiler", self.boiler), *self.rooms.items()]:
-            for key in ("enabled", "occupancy_enabled", "sensor_match_enabled"):
+            for key in (
+                "enabled",
+                "occupancy_enabled",
+                "sensor_match_enabled",
+                "predictive_maintenance_enabled",
+            ):
                 value = self.settings.get("flags", {}).get(f"{scope}:{key}")
                 if value is not None and hasattr(c, key):
                     setattr(c, key, value)
@@ -741,7 +746,7 @@ class Controls:
             )
             if goal is None:
                 return mode, None
-        return mode, optimum.preheat(room_id, now)
+        return mode, optimum.preheat(room_id, now, room_cycle=zone is not None)
 
     def preheat_rooms(self, now=None):
         """``PreheatRoom`` for every room warming under a plan right now (empty when none).
@@ -759,11 +764,18 @@ class Controls:
         if plan is None or not plan.started:
             return None
         optimum = getattr(self.heating, "optimum", None)
-        air = c.data.air_temp if c.data else None
+        current = c.air_observed or c.data
+        air = current.air_temp if current else None
         expected = plan.expected_at(now)
         fit = getattr(optimum, "fits", {}).get(room_id)
         coast = fit.coast_up_k if fit else DEFAULT_COAST_UP_K
         tolerance = optimum._tolerance()
+        if plan.recovering:
+            # Once stored heat failed to hold the room, aim back inside the
+            # band even if it is still ahead of the original trajectory.
+            coast = 0.0
+            expected = plan.goal
+            tolerance = plan.recovery_threshold(tolerance)
         return PreheatRoom(
             room_id=room_id,
             name=c.room_name,
@@ -775,7 +787,7 @@ class Controls:
             started_at=plan.begin,
             switch_at=plan.switch_at,
             planned_minutes=plan.planned_minutes,
-            done=air is not None and round(plan.goal - air, 4) <= tolerance + coast,
+            done=air is not None and round(plan.goal - air, 4) <= tolerance + coast + 1e-9,
             coast_up_k=coast,
             output_kw=(
                 c.data.installed_output_dt50_w / 1000

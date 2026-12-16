@@ -33,6 +33,25 @@ def test_offset_is_capped_and_on_the_thermostat_grid():
     assert to_zone(None, 0.4) is None
 
 
+async def test_warm_valve_head_raises_only_the_zone_command(hass, controlled, sources):  # noqa: F811
+    hass.states.async_set("climate.study", "auto", {"current_temperature": 19.5, "temperature": 20})
+    _, controls, calls = await start(hass, controlled)
+    await handover(controls)
+    await controls.set_mode("study", "active")
+    room = controls.rooms["study"]
+    # Study at 06:50. The filtered gap is smaller than the instantaneous 1.5 K.
+    room._store.set("sensor_gap", -0.56)
+    goal = room.data.air_setpoint
+    await hass.services.async_call("switch", "turn_on", {"entity_id": SWITCH}, blocking=True)
+    await hass.async_block_till_done()
+    assert room.data.sensor_match and room.data.sensor_offset_k == -0.6
+    assert room.data.air_setpoint == goal
+    assert [d for kind, d in calls if kind == "ramses"][-1]["setpoint"] == pytest.approx(goal + 0.6)
+    await hass.services.async_call("switch", "turn_off", {"entity_id": SWITCH}, blocking=True)
+    await hass.async_block_till_done()
+    assert not room.data.sensor_match and room.data.sensor_offset_k == 0
+
+
 async def test_matching_writes_the_target_less_the_gap(hass, controlled, sources):  # noqa: F811
     # The room sensor reads 18.0; the zone's own sensor reads 0.5 K lower.
     hass.states.async_set("climate.study", "auto", {"current_temperature": 17.5, "temperature": 20})

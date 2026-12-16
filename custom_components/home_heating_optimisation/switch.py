@@ -1,4 +1,4 @@
-"""Persistent per-module enable, room occupancy and sensor-match settings."""
+"""Persistent module and room control switches."""
 
 from homeassistant.components.switch import SwitchEntity
 
@@ -22,7 +22,12 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 for key in (
                     ["enabled"]
                     if scope == "boiler"
-                    else ["enabled", "occupancy_enabled", "sensor_match_enabled"]
+                    else [
+                        "enabled",
+                        "occupancy_enabled",
+                        "sensor_match_enabled",
+                        "predictive_maintenance_enabled",
+                    ]
                 )
             ]
         )

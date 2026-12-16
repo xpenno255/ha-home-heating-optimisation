@@ -107,6 +107,7 @@ from .const import (
     THERMOSTAT_STEP,
 )
 from .core.geometry import RoomGeometry, load_house, load_room
+from .core.maintenance import LOOKAHEAD, MAX_GAP, CoolingTrend
 from .core.model import (
     Correction,
     Environment,
@@ -271,8 +272,7 @@ class OTCoordinatorData:
     # The accepted air reading as an observation: when its source was last written, when
     # its value last changed, and whether it is a new report from the room's own sensor ("ok") or something lesser
     # ("fallback", "unchanged since the start", "not heard since the start", "no
-    # reading"). For the planner and the trial record; the room's own control does not
-    # depend on these.
+    # reading"). Used by the planner, the cooling forecast and the trial record.
     air_reported_at: datetime | None = None
     # When the value last changed: the one time a reading is certainly a new measurement
     # (a radio integration can re-write an unchanged cached value at any time).
@@ -296,6 +296,7 @@ class OTCoordinatorData:
     overdrive_k: float = 0.0
     # The part of the overdrive that stays on when the room is on target.
     overdrive_hold_k: float = 0.0
+    maintenance_push_k: float = 0.0
     # Heat spreading: the lift worked out for this room, and whether it was applied
     # ("active") or only reported ("shadow").
     spread_k: float | None = None
@@ -398,6 +399,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._air_standin_reason = ""
         self._air_heard_at: datetime | None = None
         self._overdrive = self._restored_overdrive(store)
+        self.predictive_maintenance_enabled = False
+        self._cooling = CoolingTrend()
         self._air_fallback_since: datetime | None = None
         # The room sensor's value when first seen after this start, and when that was;
         # _air_heard once it has changed.
@@ -900,8 +903,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         """Describe this cycle's air reading for the pre-heat planner and the record.
 
         Sets ``air_reported_at``, ``air_changed_at``, ``air_qualified``, ``air_quality``,
-        ``air_evidence_at`` and ``air_evidence`` on ``d``. Nothing in the room's own
-        control reads them.
+        ``air_evidence_at`` and ``air_evidence`` on ``d``. The optional cooling
+        forecast also needs fresh evidence from the selected sensor.
 
         Qualified means a reading from the room's own sensor (or the zone's, where the
         room has no other) that is known to be newer than this start. Not qualified, with
@@ -1497,6 +1500,26 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         brief = fallback and now - self._air_fallback_since < AIR_FALLBACK_HOLD
         return starting or brief
 
+    def _maintenance_now(self, d, now, limit, period_s) -> float:
+        occupied = (
+            d.occupancy_status == "occupied" and d.away_status in ("home", "visitor", "off")
+        ) or (d.occupancy_status == "disabled" and d.away_status in ("home", "visitor"))
+        if (
+            not occupied
+            or d.away_setback_k
+            or not d.air_qualified
+            or d.air_standin
+            or not d.air_temp_source
+            or not d.air_evidence_at
+            or not timedelta() <= now - d.air_evidence_at <= MAX_GAP
+            or (d.next_switchpoint_at and d.next_switchpoint_at <= now + LOOKAHEAD)
+        ):
+            self._cooling.clear()
+            return 0.0
+        return self._cooling.push(
+            now, d.air_temp_source, d.air_setpoint, d.air_temp, limit, period_s
+        )
+
     def _overdrive_now(self, d, now, preheating, hold=False) -> float:
         """Advance this room's overdrive (see ``core.overdrive``); returns it in K.
 
@@ -1504,6 +1527,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         ``hold`` freezes it at its present value for this cycle.
         """
         if hold:
+            self._cooling.clear()
             return self._overdrive.value
         try:
             cfg = self._overdrive_settings() or {}
@@ -1518,10 +1542,12 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             _LOGGER.debug("OT %s: overdrive settings failed", self.room_name, exc_info=True)
             limit = None
         if not limit:
+            self._cooling.clear()
             self._overdrive = OverdriveState()
             return 0.0
         usable = d.time_window_active and None not in (d.air_temp, d.air_setpoint)
         if not usable or preheating:
+            self._cooling.clear()
             # Outside the room's window, without readings, or while the pre-heat push has
             # taken over: no overdrive, but the hold is kept for when the room is back. It
             # describes the room, not the hour, and takes hours to learn.
@@ -1541,6 +1567,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         hold = hold_step(state.hold, short, house_push, seconds, limit)
         state = replace(state, hold=hold, hold_at=now)
         self._overdrive = overdrive_step(state, with_hold(push, hold, limit, short), now, period_s)
+        # A forecast never feeds the learned hold or the restored overdrive.
+        if self.predictive_maintenance_enabled:
+            d.maintenance_push_k = self._maintenance_now(d, now, limit, period_s)
+        else:
+            self._cooling.clear()
         return self._overdrive.value
 
     def _preheat_now(self, now, zone, goal):
@@ -2200,11 +2231,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         d.preheat_push_k = self._preheat_push() if preheating else 0.0
         d.spread_k, d.spread_mode = self._spread_now(now, preheating or passive is not None)
         computed = to_zone(d.air_setpoint, d.sensor_offset_k)
-        # A lift replaces the overdrive when it is the larger: it never adds to a push.
-        spreading = (
-            d.spread_mode == "active" and d.spread_k is not None and d.spread_k > d.overdrive_k
-        )
-        zone_push = d.spread_k if spreading else d.overdrive_k
+        window_open = self._any_on(window_ids)
+        if window_open:
+            self._cooling.clear()
+            d.maintenance_push_k = 0.0
+        maintaining = d.maintenance_push_k > 0 and d.maintenance_push_k > d.overdrive_k
+        zone_push = d.maintenance_push_k if maintaining else d.overdrive_k
+        spreading = d.spread_mode == "active" and d.spread_k is not None and d.spread_k > zone_push
+        if spreading:
+            zone_push = d.spread_k
         if computed is not None and zone_push:
             computed = round(computed + zone_push, 2)
         preheat_zone = to_zone(preheat_goal, d.sensor_offset_k)
@@ -2222,7 +2257,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             computed_setpoint=computed,
             zone=zone,
             memory=self._memory(),
-            any_window_open=self._any_on(window_ids),
+            any_window_open=window_open,
             command_reverted=self._command_reverted,
             retry_reverted_command=(self._command_reverted and not self._reversion_retry_used),
             preheat_setpoint=preheat_zone if preheating else None,
@@ -2255,6 +2290,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             self._schedule_retry()
         else:
             decision = decide(inputs)
+        if decision.state not in (State.ACTIVE, State.SHADOW):
+            self._cooling.clear()
+            d.maintenance_push_k = 0.0
         d.state, d.reason, d.action = decision.state.value, decision.reason, decision.action.value
         d.would_write = (
             decision.would_write if decision.state is State.SHADOW else decision.setpoint
@@ -2269,6 +2307,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             d.reason += f"; away -{d.away_setback_k:.1f}"
         if spreading and decision.state in (State.ACTIVE, State.SHADOW):
             d.reason += f"; spreading heat {d.spread_k:+.1f}"
+        elif maintaining and decision.state in (State.ACTIVE, State.SHADOW):
+            # The rooms card shows the effective push, while the store retains
+            # only the ordinary shortfall control for restart.
+            d.overdrive_k = d.maintenance_push_k
+            d.reason += f"; predictive maintenance {d.maintenance_push_k:+.1f}"
         elif d.overdrive_k and decision.state in (State.ACTIVE, State.SHADOW):
             d.reason += f"; overdrive {d.overdrive_k:+.1f}"
             if d.overdrive_hold_k >= 0.05:
@@ -2290,6 +2333,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     "sensor_offset_k": d.sensor_offset_k,
                     "overdrive_k": d.overdrive_k,
                     "overdrive_hold_k": d.overdrive_hold_k,
+                    "maintenance_push_k": d.maintenance_push_k,
                     "spread_k": d.spread_k,
                     "spread_mode": d.spread_mode,
                     "preheat_push_k": d.preheat_push_k,

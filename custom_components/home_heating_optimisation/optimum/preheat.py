@@ -22,6 +22,43 @@ MAX_CHARGES = 10
 # Observed charges outside this range are a glitch (a flickering relay, a stuck flag).
 CHARGE_RANGE = (5, 180)
 
+# The model already learns from pulsed heat. Cover only repeated, long pauses
+# near the deadline that exceed the time the model has already allowed.
+GAP_WINDOW_MIN = 30
+MAX_GAP_LEAD_MIN = 10
+MIN_GAP_DAYS = 3
+
+
+def boiler_gap_minutes(burns, local_switch):
+    """Median longest pause in the last half hour at this local switch time.
+
+    Only count days bracketed by completed space-heating burns. A hot-water
+    charge or an unobserved stretch over 45 minutes makes the day unusable.
+    """
+    gaps = []
+    for days in range(1, 8):
+        end = (local_switch - timedelta(days=days)).timestamp()
+        start = end - GAP_WINDOW_MIN * 60
+        previous = None
+        longest = 0.0
+        for at, seconds, _, dhw in burns:
+            if at + seconds < start - 45 * 60:
+                continue
+            if dhw:
+                if at + seconds > start:
+                    break
+                previous = None
+                continue
+            if at > start:
+                if previous is None or at - previous > 45 * 60:
+                    break
+                longest = max(longest, min(at, end) - max(previous, start))
+            previous = at + seconds
+            if previous >= end:
+                gaps.append(longest / 60)
+                break
+    return round(statistics.median(gaps), 1) if len(gaps) >= MIN_GAP_DAYS else 0.0
+
 
 def _at(ts):
     return datetime.fromtimestamp(ts, timezone.utc) if ts is not None else None
@@ -86,6 +123,35 @@ class PreheatPlan:
     lead_bias_minutes: float = 0.0
     # A changed goal still needs heat, but cannot teach the original start time.
     original_goal: float | None = None
+    gap_lead_minutes: float = 0.0
+    # Keep the first arrival for diagnosis, but don't learn an early start
+    # from a room which subsequently slipped below the band before the rise.
+    lost_band: bool = False
+    recovering: bool = False
+
+    @staticmethod
+    def recovery_threshold(tolerance):
+        return max(0.0, tolerance - 0.1)
+
+    def observe(self, now, temp, tolerance):
+        """Recover a lost arrival until one sensor step inside the band."""
+        short = round(self.goal - temp, 4)
+        arrived = self.arrived_at
+        if arrived is None and short <= tolerance:
+            arrived = now
+        lost, recovering = self.lost_band, self.recovering
+        if arrived is not None and now < self.switch_at:
+            if short > tolerance:
+                lost = recovering = True
+            elif short <= self.recovery_threshold(tolerance) + 1e-9:
+                recovering = False
+        return replace(
+            self,
+            arrived_at=arrived,
+            peak_temp=temp if self.peak_temp is None else max(temp, self.peak_temp),
+            lost_band=lost,
+            recovering=recovering,
+        )
 
     @property
     def begin(self):
@@ -132,6 +198,9 @@ class PreheatPlan:
             "start_reason": self.start_reason,
             "switch_temp": self.switch_temp,
             "lead_bias_minutes": self.lead_bias_minutes,
+            "gap_lead_minutes": self.gap_lead_minutes,
+            "lost_band": self.lost_band,
+            "recovering": self.recovering,
             "obs_before": _slot_out(self.obs_before),
             "obs_after": _slot_out(self.obs_after),
             "capture": self.capture,
@@ -165,6 +234,9 @@ class PreheatPlan:
             start_reason=str(raw.get("start_reason") or ""),
             switch_temp=raw.get("switch_temp"),
             lead_bias_minutes=float(raw.get("lead_bias_minutes") or 0.0),
+            gap_lead_minutes=float(raw.get("gap_lead_minutes") or 0.0),
+            lost_band=bool(raw.get("lost_band")),
+            recovering=bool(raw.get("recovering")),
             obs_before=_slot_in(raw.get("obs_before")),
             obs_after=_slot_in(raw.get("obs_after")),
             capture=raw.get("capture") if isinstance(raw.get("capture"), dict) else None,
@@ -342,7 +414,7 @@ def lead_lesson(plan, tolerance=ARRIVAL_TOLERANCE_K) -> tuple[float | None, str]
     early = 0.0
     # An arrival only times the start if the room had a climb to make: one that began
     # inside the tolerance "arrived" at once, whenever it started.
-    if plan.arrived_at is not None and rise > edge:
+    if plan.arrived_at is not None and rise > edge and not plan.lost_band:
         ahead = (plan.switch_at - plan.arrived_at).total_seconds() / 60
         early = round(max(0.0, ahead - EARLY_ARRIVAL_MINUTES), 1)
     if short > edge:

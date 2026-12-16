@@ -2,6 +2,13 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.39.0 - predictive room maintenance and preheat recovery
+
+- Each room has a **Predictive maintenance enabled** switch, off by default. During an occupied comfort period, a sustained fall over 20 to 30 minutes can raise the zone target by up to 0.3 K before the air falls 0.2 K below its goal. The forecast uses fresh readings from the room sensor. It respects the room's overdrive limit and leaves the learned hold and boiler settings unchanged.
+
+- Preheating can start up to ten minutes earlier when the boiler regularly stops firing near the scheduled rise. The planner looks at the longest pause in the final half hour at the same local time over the previous seven days. It needs at least three days with recorded heating burns covering or bracketing that window. It excludes hot-water charges and gaps over 45 minutes. The median pause only adds time beyond the existing margin, delay and learned extra lead. A learned reduction in lead takes priority.
+- Room checks now record brief arrivals between planning cycles. If the room slips below tolerance before the scheduled rise, heating assistance resumes until the reading is 0.1 K inside the band or reaches the goal. A brief arrival followed by a dip cannot teach a later start. The preheat sensor shows the additional minutes, first arrival, and whether the room slipped below tolerance or is recovering.
+
 ## 0.38.0 - preheat goal changes, residual warming and history
 
 - A running warm-up follows schedule edits and air goal changes of at least 0.3 K. It keeps its start time, resets the arrival and peak, and records the original goal. A changed goal teaches nothing about the start time. A moved or cancelled rise releases the old plan.
