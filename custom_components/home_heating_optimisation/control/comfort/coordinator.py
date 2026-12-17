@@ -107,7 +107,7 @@ from .const import (
     THERMOSTAT_STEP,
 )
 from .core.geometry import RoomGeometry, load_house, load_room
-from .core.maintenance import LOOKAHEAD, MAX_GAP, CoolingTrend
+from .core.maintenance import LOOKAHEAD, MAX_GAP, MAX_PUSH_K, CoolingTrend
 from .core.model import (
     Correction,
     Environment,
@@ -297,6 +297,7 @@ class OTCoordinatorData:
     # The part of the overdrive that stays on when the room is on target.
     overdrive_hold_k: float = 0.0
     maintenance_push_k: float = 0.0
+    cycle_shadow: dict | None = None
     # Heat spreading: the lift worked out for this room, and whether it was applied
     # ("active") or only reported ("shadow").
     spread_k: float | None = None
@@ -363,6 +364,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         overdrive_settings=None,
         away_setback=None,
         spread_hint=None,
+        cycle_hint=None,
         passive_hint=None,
         stale_limit=None,
     ) -> None:
@@ -388,6 +390,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._away_setback = away_setback or (lambda _now: (0.0, "off"))
         # (lift K, mode) from the house's heat spreading (see control.spread).
         self._spread_hint = spread_hint or (lambda _now: (None, "off"))
+        self._cycle_hint = cycle_hint
+        self._last_cycle_proposal = None
+        self._cycle_limit = 0.0
         # ``() -> str | None``: why the integration must stand down (the Evohome controller
         # is in away or off), or None. While set the room is left alone, as in holiday mode.
         self._passive_hint = passive_hint or (lambda: None)
@@ -1520,6 +1525,54 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             now, d.air_temp_source, d.air_setpoint, d.air_temp, limit, period_s
         )
 
+    def _cycle_shadow(self, d, inputs, zone_push):
+        """Evaluate the alternative after deciding, with no access to the write path."""
+        now = inputs.now
+        try:
+            forecast = self._cooling.cycle_forecast(now, self._cycle_hint(now))
+            if not forecast:
+                return
+            d.cycle_shadow = {
+                "mode": "shadow",
+                **forecast,
+                "comfort_goal_c": d.target_ot,
+                "operative_c": d.operative_temp,
+                "push_k": 0.0,
+                "would_write": None,
+            }
+            if not forecast["early"] or self._cycle_limit <= zone_push or self._cycle_limit <= 0:
+                return
+            if (
+                self._last_cycle_proposal
+                and (now - self._last_cycle_proposal).total_seconds() < self._cycle_period
+            ):
+                return
+            target = to_zone(d.air_setpoint, d.sensor_offset_k)
+            if target is None:
+                return
+            alternative = decide(
+                replace(
+                    inputs,
+                    shadow_mode=False,
+                    computed_setpoint=round(target + self._cycle_limit, 2),
+                )
+            )
+            d.cycle_shadow["push_k"] = self._cycle_limit
+            if alternative.action is not Action.WRITE or alternative.state is not State.ACTIVE:
+                return
+            if alternative.setpoint is None or (
+                d.would_write is not None and alternative.setpoint <= d.would_write
+            ):
+                return
+            self._last_cycle_proposal = now
+            d.cycle_shadow["would_write"] = alternative.setpoint
+            self._journal(
+                "cycle_maintenance",
+                {**d.cycle_shadow, "outcome": "shadow", "actual_target": d.would_write},
+            )
+        except Exception:
+            _LOGGER.debug("Cycle forecast unavailable", exc_info=True)
+
     def _overdrive_now(self, d, now, preheating, hold=False) -> float:
         """Advance this room's overdrive (see ``core.overdrive``); returns it in K.
 
@@ -1569,6 +1622,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._overdrive = overdrive_step(state, with_hold(push, hold, limit, short), now, period_s)
         # A forecast never feeds the learned hold or the restored overdrive.
         if self.predictive_maintenance_enabled:
+            self._cycle_limit = min(MAX_PUSH_K, limit)
+            self._cycle_period = period_s
             d.maintenance_push_k = self._maintenance_now(d, now, limit, period_s)
         else:
             self._cooling.clear()
@@ -2297,6 +2352,13 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         d.would_write = (
             decision.would_write if decision.state is State.SHADOW else decision.setpoint
         )
+        if (
+            self._cycle_hint
+            and self.predictive_maintenance_enabled
+            and decision.state in (State.ACTIVE, State.SHADOW)
+            and not window_open
+        ):
+            self._cycle_shadow(d, inputs, zone_push)
         if preheat_now and preheat_mode == "active":
             d.preheating = decision.state is State.PREHEAT
             d.preheat_status = "pre-heating" if d.preheating else "blocked"

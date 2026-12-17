@@ -74,6 +74,47 @@ class CoolingTrend:
             and air - (start - air) * (LOOKAHEAD / span) <= goal - 0.2 + 1e-6
         )
 
+    def cycle_forecast(self, now, opportunity):
+        """Read the accepted trend without changing live cooldown or learned state."""
+        if not self._samples or not opportunity:
+            return None
+        span = (now - self._samples[0][0]).total_seconds() / 60
+        if span < 20:
+            return None
+        goal = self._key[1]
+        air = self._samples[-1][1]
+        # Project to the next call plus a small allowance for radiator response.
+        horizon = min(20, opportunity.wait_min + 4)
+        readings = [((now - t).total_seconds() / 60, v) for t, v in self._samples]
+        first = [v for age, v in readings if age >= 15]
+        mid = [v for age, v in readings if 3 <= age < 12]
+        recent = [v for age, v in readings if age < 5]
+        if min(len(first), len(mid), len(recent)) < 2:
+            return None
+        start, middle = median_low(first), median_low(mid)
+        predicted = air - max(0, start - air) * horizon / span
+        # A second drop matters sooner when a long pause is looming. Require
+        # three distinct levels, and leave established deficits to recovery.
+        early = (
+            opportunity.remaining_min <= 6
+            and opportunity.wait_min >= 5
+            and goal - 0.2 + 1e-6 < air <= goal + 0.2 + 1e-6
+            and air <= min(recent)
+            and start - middle >= 0.1 - 1e-6
+            and middle - air >= 0.1 - 1e-6
+            and predicted <= goal + 1e-6
+        )
+        return {
+            "phase": opportunity.phase,
+            "remaining_min": round(opportunity.remaining_min, 1),
+            "wait_min": round(opportunity.wait_min, 1),
+            "horizon_min": round(horizon, 1),
+            "predicted_air_c": round(predicted, 2),
+            "goal_c": goal,
+            "air_c": air,
+            "early": early,
+        }
+
     def _confirmed_decline(self, now, air):
         """Catch a recent second step before it reaches the middle third."""
         # A single low reading near the goal can be sensor jitter.

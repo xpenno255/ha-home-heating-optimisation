@@ -2,6 +2,11 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.40.0 - cycle-aware room forecasts and circulation monitoring in shadow mode
+
+- Rooms with predictive maintenance enabled now record a shadow forecast using the observed timing of boiler calls. It compares the existing decision with an earlier comfort request and records the estimated operative temperature alongside the air goal.
+- A separate circulation diagnostic records sustained mismatches between burner power and valve relay states, and high flow temperatures during heating or shortly after shutdown. Both additions are observation only.
+
 ## 0.39.1 - earlier predictive room maintenance
 
 - Rooms with predictive maintenance enabled can respond up to 0.1 K above the air goal after two cooling steps of at least 0.1 K each and a repeated low reading. The 0.3 K maximum lift, normal forecast, occupancy checks and boiler settings are unchanged.

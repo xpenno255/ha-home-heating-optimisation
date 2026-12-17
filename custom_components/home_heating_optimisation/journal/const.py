@@ -43,6 +43,8 @@ KINDS = (
     "preheat",
     "dhw_anticycle",
     "sensor_watch",
+    "cycle_maintenance",
+    "circulation",
 )
 ORIGINS = ("controller", "user", "service", "source", "advisor", "unknown")
 UNKNOWN = "unknown"

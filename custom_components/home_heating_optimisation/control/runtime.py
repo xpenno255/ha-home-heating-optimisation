@@ -24,6 +24,7 @@ from .boiler.warmup_policy import warmup_config
 from .comfort.const import CONF_RUN_INTERVAL
 from .comfort.coordinator import OTCoordinator
 from .comfort.hub import OTHubData
+from .cycle_watch import CycleWatch
 from .sensor_watch import stale_limit
 from .spread import CALLING_DEMAND, Spread, SpreadInputs, SpreadRoom
 from .store import ControlStore
@@ -73,6 +74,7 @@ class Controls:
         self.boiler = None
         self.away = None
         self.spread = Spread()
+        self.cycle_watch = CycleWatch(hass, self.journal_event)
         self.closed = False
         self.ready = False
         self.lock = asyncio.Lock()
@@ -227,6 +229,7 @@ class Controls:
                 overdrive_settings=lambda: warmup_config(self.heating.config),
                 away_setback=self.away_setback,
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
+                cycle_hint=self.cycle_watch.estimate,
                 passive_hint=self.passive_reason,
                 stale_limit=lambda: stale_limit(self.heating.config),
             )
@@ -555,6 +558,7 @@ class Controls:
         if not self.config:
             return
         self.hub.restore_complete = True
+        self.cycle_watch.start(self.config["boiler"]["config"])
         for c in self.rooms.values():
             c.mark_restore_complete()
         for subscribe in (
@@ -678,6 +682,7 @@ class Controls:
             "away": self.away.report() if self.away else None,
             "system_mode": self.system_mode.report(),
             "spread": self.spread_report(),
+            "circulation": self.cycle_watch.report(),
         }
 
     def dhw_report(self):
@@ -853,6 +858,7 @@ class Controls:
             return {"status": "error", "last_error": f"{type(err).__name__}: {err}"}
 
     async def stop(self):
+        self.cycle_watch.stop()
         self.closed = True
         self.ready = False
         # Stop callbacks before cancelling in-flight updates; no later call may acquire ownership.

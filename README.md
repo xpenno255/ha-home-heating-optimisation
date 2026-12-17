@@ -250,6 +250,40 @@ Assistant AI Task profiles per task. Extended OpenAI Conversation manages local
 Gemma; the built-in Anthropic integration manages Claude credentials, model and
 supported effort settings. See [Heating Advisor setup and limits](docs/heating-advisor.md) for profile selection, scheduled reviews and report actions. AI calls require explicit enablement. AI cannot activate the controller or issue actuator commands.
 
+## Shadow observations
+
+The existing predictive maintenance switch for each room also enables a comparison with
+an earlier request for heat. The comparison has no actuator path. It leaves existing
+heating, preheat, hot water, override and learning decisions unchanged.
+
+- The room control state carries `cycle_shadow` once the room has enough continuous
+  cooling history and there is an estimate of the next boiler call. A null value means
+  there is no eligible forecast. The estimate uses recent pauses and looks for at least
+  three stops aligned with a 10 or 20 minute cycle. Timing is learned again on restart.
+- During a pause or the last six minutes of a likely call, the forecast projects two
+  observed cooling steps to the next call plus four minutes for heat delivery, capped
+  at 20 minutes. A room within 0.2 K of its goal can qualify if the air is forecast
+  to reach or fall below the goal. The proposed lift is limited to 0.3 K and the room
+  limit. The journal records `cycle_maintenance` when the alternative passes the
+  room policy and would produce an additional or higher command.
+- Compare occupied time below the scheduled operative target, depth of dips, recovery
+  and overshoot around these events. The forecast records the air goal, projected air
+  temperature, current estimated operative temperature and comfort goal. A shadow
+  request alone cannot establish that a room would have warmed up.
+
+The boiler mode sensor and `get_control_report` expose `circulation`, including source
+availability and the last completed incident. The observer looks for a single RAMSES
+working schema with distinct appliance, heating and hot water relay IDs, matching
+binary sensors ending in `_active`. It uses the configured burner power, current flow
+and flow setpoint. Missing or ambiguous observations limit the available diagnostics.
+
+The `circulation` journal records heating burns with both valve relays reporting off
+for at least 20 seconds while firing, or flow reaching 80 degrees Celsius. It follows
+residual heat for up to 90 seconds after firing ends, stopping at the next burn.
+These are observation thresholds. A relay state cannot establish physical valve
+position or water flow. No incident suppresses a comfort recommendation or changes
+a setting. Use `get_journal` with either event kind to review completed events.
+
 ## Development
 
 ```bash
