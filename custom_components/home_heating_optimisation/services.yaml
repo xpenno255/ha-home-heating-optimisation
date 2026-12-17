@@ -50,6 +50,8 @@ get_journal:
             - preheat
             - dhw_anticycle
             - sensor_watch
+            - cycle_maintenance
+            - circulation
     room_id:
       selector:
         text:

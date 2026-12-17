@@ -71,6 +71,8 @@ class ControlSensor(ControlEntity, SensorEntity):
             attrs["activation_block"] = self.controls.guard_reason(self.scope)
             if self.scope != "boiler":
                 attrs["write_status"] = self.coordinator.write_status
+            elif self.key == "mode":
+                attrs["circulation"] = self.controls.cycle_watch.report()
             return attrs
         if self.key == "air_temp":
             return {
