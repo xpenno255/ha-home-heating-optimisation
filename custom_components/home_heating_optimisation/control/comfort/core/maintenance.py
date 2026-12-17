@@ -8,6 +8,7 @@ HISTORY = timedelta(minutes=30)
 LOOKAHEAD = timedelta(minutes=20)
 MAX_GAP = timedelta(minutes=6)
 MAX_PUSH_K = 0.3
+EARLY_MARGIN_K = 0.1
 
 
 class CoolingTrend:
@@ -49,7 +50,7 @@ class CoolingTrend:
 
     def _falling(self, now, goal, air):
         # Leave recovery to the normal shortfall control. Stop on a rebound.
-        if not -1e-6 <= goal - air < 0.2 - 1e-6:
+        if not -EARLY_MARGIN_K - 1e-6 <= goal - air < 0.2 - 1e-6:
             return False
         samples = self._samples
         span = now - samples[0][0]
@@ -60,6 +61,10 @@ class CoolingTrend:
         recent = [v for t, v in samples if now - t < span / 3]
         if min(len(early), len(middle), len(recent)) < 2 or air > min(recent):
             return False
+        if self._confirmed_decline(now, air):
+            return True
+        if air > goal + 1e-6:
+            return False
         # An observed intermediate level rules out a single step down. Use the
         # full elapsed time for a conservative extrapolation to the lower band.
         start, mid = median_low(early), median_low(middle)
@@ -68,3 +73,20 @@ class CoolingTrend:
             and mid - air >= 0.1 - 1e-6
             and air - (start - air) * (LOOKAHEAD / span) <= goal - 0.2 + 1e-6
         )
+
+    def _confirmed_decline(self, now, air):
+        """Catch a recent second step before it reaches the middle third."""
+        # A single low reading near the goal can be sensor jitter.
+        if not any(
+            timedelta(minutes=2) <= now - t < timedelta(minutes=5) and v == air
+            for t, v in self._samples
+        ):
+            return False
+        first = [v for t, v in self._samples if now - t >= timedelta(minutes=15)]
+        middle = [
+            v for t, v in self._samples if timedelta(minutes=5) <= now - t < timedelta(minutes=15)
+        ]
+        if min(len(first), len(middle)) < 2:
+            return False
+        mid = median_low(middle)
+        return median_low(first) - mid >= 0.1 - 1e-6 and mid - air >= 0.1 - 1e-6

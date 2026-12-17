@@ -2,6 +2,10 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.39.1 - earlier predictive room maintenance
+
+- Rooms with predictive maintenance enabled can respond up to 0.1 K above the air goal after two cooling steps of at least 0.1 K each and a repeated low reading. The 0.3 K maximum lift, normal forecast, occupancy checks and boiler settings are unchanged.
+
 ## 0.39.0 - predictive room maintenance and preheat recovery
 
 - Each room has a **Predictive maintenance enabled** switch, off by default. During an occupied comfort period, a sustained fall over 20 to 30 minutes can raise the zone target by up to 0.3 K before the air falls 0.2 K below its goal. The forecast uses fresh readings from the room sensor. It respects the room's overdrive limit and leaves the learned hold and boiler settings unchanged.

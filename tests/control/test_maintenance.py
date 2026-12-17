@@ -44,13 +44,30 @@ def test_falling_at_target_anticipates_a_dip_and_stops_on_rebound():
         [20.1, 20.0] * 16,
         [20.3] * 15 + [19.9] * 17,
         [19.8] * 10 + [19.9] * 10 + [20] * 12,
-        [20.4] * 10 + [20.3] * 10 + [20.1] * 12,
+        [20.4] * 10 + [20.3] * 10 + [20.2] * 12,
         [20.2] * 10 + [20.1] * 10 + [19.7] * 12,
     ],
 )
 def test_no_push_for_flat_noise_single_drop_rise_surplus_or_recovery(series):
     trend = CoolingTrend()
     assert not any(push(trend, m, v) for m, v in enumerate(series))
+
+
+@pytest.mark.parametrize("goal", [19.9, 20.1])
+def test_recent_second_step_starts_early_only_after_a_repeated_low(goal):
+    trend = CoolingTrend()
+    readings = [20.2] * 19 + [20.1] * 7 + [20.0, 20.1]
+    for minute, temp in enumerate(readings):
+        assert push(trend, minute, temp, goal=goal) == 0
+    assert push(trend, 28, 20.0, goal=goal) == 0.3
+    assert push(trend, 29, 20.0, goal=goal, limit=0.2) == 0.2
+    assert push(trend, 30, 20.1, goal=goal) == 0
+
+
+def test_above_goal_a_single_low_does_not_start_a_push():
+    trend = CoolingTrend()
+    for minute, temp in enumerate([20.3] * 12 + [20.2] * 12 + [20.1, 20.2, 20.2]):
+        assert push(trend, minute, temp) == 0
 
 
 @pytest.mark.parametrize("change", [{"source": "other"}, {"goal": 20.1}, {"minute": 27}])
