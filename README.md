@@ -150,7 +150,9 @@ The rooms card shows "Paused" while this applies, and the daily scorecard counts
 
 Turn on **Predictive maintenance enabled** for individual rooms where the temperature tends to drift down during an occupied period. It starts off and requires an overdrive limit. Use room checks at least every five minutes. With occupancy control enabled the room must be occupied. With it disabled the house must report home or visitor mode. The normal operating window and manual controls still apply.
 
-The controller checks for a sustained fall over 20 to 30 minutes. If the air is at its goal or just below it and could fall 0.2 K below goal within 20 minutes, the zone can receive a 0.3 K lift, capped by the overdrive limit. The largest of this lift, regular overdrive and active heat spreading wins. A rebound, a gap in sensor evidence, a change of air goal or an approaching switchpoint ends the forecast. The room state shows `maintenance_push_k` and its reason identifies when the forecast sets the command. The air goal and boiler settings stay unchanged.
+The controller checks for a sustained fall over 20 to 30 minutes. It can act up to 0.1 K above the air goal if the temperature falls in two steps of at least 0.1 K each and the current low was also observed two to five minutes ago. At or just below goal it can also act when the forecast shows a fall to 0.2 K below goal within 20 minutes.
+
+The zone can receive a 0.3 K lift, capped by the overdrive limit. The largest of this lift, regular overdrive and active heat spreading wins. A rebound, a gap in sensor evidence, a change of air goal or an approaching switchpoint ends the forecast. The room state shows `maintenance_push_k` and its reason identifies when the forecast sets the command. The air goal and boiler settings stay unchanged.
 
 ## Rooms card
 
