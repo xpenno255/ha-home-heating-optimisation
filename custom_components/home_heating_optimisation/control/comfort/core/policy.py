@@ -352,6 +352,11 @@ def _write(
 def decide(inp: PolicyInputs) -> Decision:
     """One policy evaluation. Exactly one state; at most one action."""
     p = inp.params
+    # Doors and windows are followed on every evaluation, whatever happens next. A room
+    # outside its operating window still sees the contact close, so the close delay runs
+    # out overnight instead of starting when the window next opens (Kitchen bifold, open
+    # 19:20-22:40 on 18 Dec, cost 10 C for 05:22-05:38 the next morning).
+    m = _update_window_memory(inp)
 
     # 1. Off / holiday / outside window: hands off, releasing anything we hold.
     if not inp.room_enabled or not inp.hub_enabled or inp.holiday_mode or inp.passive_reason:
@@ -366,7 +371,7 @@ def decide(inp: PolicyInputs) -> Decision:
                 else inp.passive_reason
             )
         )
-        return _release_or_none(State.OFF, why, inp)
+        return _release_or_none(State.OFF, why, inp, m)
     # A due pre-heat runs before the operating window opens: that is its whole point
     # (live 25 Oct: windows open at 06:30, so 05:45 and 06:22 starts waited until 06:30).
     preheat_due = (
@@ -375,7 +380,7 @@ def decide(inp: PolicyInputs) -> Decision:
         and inp.zone.next_switchpoint_at > inp.now
     )
     if not inp.within_time_window and not preheat_due:
-        return _release_or_none(State.OUTSIDE_WINDOW, "outside operating window", inp)
+        return _release_or_none(State.OUTSIDE_WINDOW, "outside operating window", inp, m)
 
     # 2. Zone deliberately off (parked at the evohome floor): hands off, and never "manual".
     # The exception is the echo of our own in-force floor-clamped write, which must flow
@@ -390,7 +395,7 @@ def decide(inp: PolicyInputs) -> Decision:
         )
         if not echo_of_ours:
             return _release_or_none(
-                State.OFF, f"zone setpoint {cur} at off floor; leaving alone", inp
+                State.OFF, f"zone setpoint {cur} at off floor; leaving alone", inp, m
             )
 
     # 3. Manual override detection and hold. The hold deadline is frozen when the manual
@@ -399,7 +404,6 @@ def decide(inp: PolicyInputs) -> Decision:
     # it. A hand moving the dial to a different value restarts the hold. While a hold
     # stands it outranks every later branch (window, door, pre-heat, writes): the only
     # exits are expiry or the user putting the zone back on its schedule.
-    m = _update_window_memory(inp)
     z = inp.zone
     hold = _hold_standing(m, inp.now)
     back_at_schedule = (

@@ -465,6 +465,120 @@ def test_open_external_door_writes_window_setpoint():
     assert d.state is State.WINDOW_OPEN and d.setpoint == 10.0
 
 
+def _kitchen_morning(memory, now, door_open=False):
+    """The Kitchen at the start of its pre-heat, before its operating window opens."""
+    zone = ZoneState(
+        18.0,
+        18.0,
+        next_switchpoint_at=datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc),
+        next_switchpoint_setpoint=19.7,
+    )
+    return inputs(
+        params=PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15),
+        now=now,
+        within_time_window=False,
+        any_window_open=door_open,
+        zone=zone,
+        memory=memory,
+        preheat_setpoint=21.0,
+    )
+
+
+def test_door_closed_outside_the_window_does_not_set_back_the_next_morning():
+    # 18 Dec: the Kitchen bifold was open 19:20-22:40, the operating window closed at
+    # 22:30. The close was only noticed when the pre-heat began at 05:22, which then held
+    # the Kitchen at 10 C until 05:38. The close delay must run out overnight instead.
+    p = PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15)
+    at = lambda h, m: datetime(2026, 12, 18, h, m, tzinfo=timezone.utc)  # noqa: E731
+    d = decide(inputs(params=p, now=at(19, 20), any_window_open=True))
+    d = decide(inputs(params=p, now=at(19, 26), any_window_open=True, memory=d.memory))
+    assert d.state is State.WINDOW_OPEN
+    d = decide(
+        inputs(
+            params=p,
+            now=at(22, 31),
+            within_time_window=False,
+            any_window_open=True,
+            memory=d.memory,
+        )
+    )
+    assert d.state is State.OUTSIDE_WINDOW
+    d = decide(
+        inputs(
+            params=p,
+            now=at(22, 41),
+            within_time_window=False,
+            any_window_open=False,
+            memory=d.memory,
+        )
+    )
+    assert d.state is State.OUTSIDE_WINDOW
+    assert d.memory.window_open_since is None and d.memory.window_closed_at == at(22, 41)
+
+    morning = datetime(2026, 12, 19, 5, 22, tzinfo=timezone.utc)
+    d = decide(_kitchen_morning(d.memory, morning))
+    assert d.state is State.PREHEAT and d.setpoint == 21.0
+
+
+def test_door_left_open_overnight_sets_back_as_soon_as_the_room_starts():
+    # Opened after the window closed and still open at the pre-heat: it has been open for
+    # hours, so the setback applies at once rather than after another open delay.
+    opened = datetime(2026, 12, 18, 22, 50, tzinfo=timezone.utc)
+    p = PolicyParams(window_open_delay_minutes=5)
+    d = decide(inputs(params=p, now=opened, within_time_window=False, any_window_open=True))
+    assert d.state is State.OUTSIDE_WINDOW and d.memory.window_open_since == opened
+    morning = datetime(2026, 12, 19, 5, 22, tzinfo=timezone.utc)
+    d = decide(_kitchen_morning(d.memory, morning, door_open=True))
+    assert d.state is State.WINDOW_OPEN and d.setpoint == 10.0
+
+
+def test_door_closed_just_before_the_pre_heat_keeps_the_rest_of_the_close_delay():
+    p = PolicyParams(window_open_delay_minutes=5, window_close_delay_minutes=15)
+    at = lambda h, m: datetime(2026, 12, 19, h, m, tzinfo=timezone.utc)  # noqa: E731
+    d = decide(inputs(params=p, now=at(4, 50), within_time_window=False, any_window_open=True))
+    d = decide(
+        inputs(
+            params=p,
+            now=at(5, 0),
+            within_time_window=False,
+            any_window_open=True,
+            memory=d.memory,
+        )
+    )
+    d = decide(
+        inputs(
+            params=p,
+            now=at(5, 15),
+            within_time_window=False,
+            any_window_open=False,
+            memory=d.memory,
+        )
+    )
+    assert d.memory.window_closed_at == at(5, 15)
+    d = decide(_kitchen_morning(d.memory, at(5, 22)))
+    assert d.state is State.WINDOW_OPEN and d.setpoint == 10.0
+    d = decide(_kitchen_morning(d.memory, at(5, 31)))
+    assert d.state is State.PREHEAT and d.setpoint == 21.0
+
+
+def test_door_followed_while_the_room_is_off():
+    # Holiday, disabled or stood down: the contact is still followed, as outside the window.
+    opened = T0 - timedelta(minutes=30)
+    d = decide(inputs(holiday_mode=True, now=opened, any_window_open=True))
+    assert d.state is State.OFF and d.memory.window_open_since == opened
+    d = decide(
+        inputs(
+            holiday_mode=True,
+            now=opened + timedelta(minutes=10),
+            any_window_open=True,
+            memory=d.memory,
+        )
+    )
+    assert d.memory.window_override_engaged
+    d = decide(inputs(holiday_mode=True, any_window_open=False, memory=d.memory))
+    assert d.memory.window_open_since is None and d.memory.window_closed_at == T0
+
+
 # --- pre-heat ----------------------------------------------------------------
 
 
