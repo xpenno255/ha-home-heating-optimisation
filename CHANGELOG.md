@@ -2,6 +2,12 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.40.1 - a door closed overnight no longer sets a room back the next morning
+
+- **Fix: doors and windows are followed around the clock.** A room outside its operating window, or switched off, on holiday or stood down, now still records an outside door or window opening and closing. Until now those checks stopped before the contact was looked at, so a door that closed overnight was only noticed when the room next started, and the close delay (15 minutes at the window setpoint) began then.
+- A door left open overnight sets the room back as soon as its pre-heat or operating window starts, without waiting another open delay. A door shut shortly before the start keeps only what is left of its close delay. Short openings still change nothing, and nothing changes inside the operating window.
+- Why: on 18 Dec the Kitchen bifold was open 19:20-22:40 and the Kitchen's window closed at 22:30. When its pre-heat began at 05:22 the next morning the Kitchen went to 10 °C until 05:38, 16 minutes taken from the warm-up.
+
 ## 0.40.0 - cycle-aware room forecasts and circulation monitoring in shadow mode
 
 - Rooms with predictive maintenance enabled now record a shadow forecast using the observed timing of boiler calls. It compares the existing decision with an earlier comfort request and records the estimated operative temperature alongside the air goal.
