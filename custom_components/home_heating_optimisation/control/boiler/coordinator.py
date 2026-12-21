@@ -15,7 +15,6 @@ from math import isfinite
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
@@ -25,6 +24,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from ...stopping import async_listen_stop
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     CONF_BOILER_RELAY_ENTITY,
@@ -449,9 +449,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             name="Boiler Flow Control",
             update_interval=timedelta(seconds=UPDATE_INTERVAL_SECONDS),
         )
-        entry.async_on_unload(
-            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_flush)
-        )
+        entry.async_on_unload(async_listen_stop(hass, self._async_flush))
 
     async def _async_flush(self, _event=None) -> None:
         """Save what the store holds; never raises (it runs while stopping)."""
