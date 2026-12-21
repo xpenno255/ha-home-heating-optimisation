@@ -1,4 +1,7 @@
-"""Score a shadow start prediction against what Evohome's own Optimum Start did (pure).
+"""Score each start prediction against the warm-up that followed (pure).
+
+A warm-up HHO's own pre-heat started is scored from that start, whether or not the room
+was ready in time; otherwise from Evohome's Optimum Start, when the room was not.
 
 A record holds the samples seen from the start of the prediction window to 120 minutes
 past the switchpoint: ``[timestamp, zone temperature, zone setpoint, outdoor]``.
@@ -93,7 +96,10 @@ def score_start(record, tolerance=0.3):
         "boost_lateness_estimate_min": None,
         "forecast_error_k": None,
     }
-    if at_switch is None or at_switch >= arrival:
+    es, early, censored = evohome_start(samples, schedule_target, switch, hho_commanded)
+    began = _temp_at(samples, es) if hho_commanded else None
+    warmed_by_hho = began is not None and began < arrival
+    if at_switch is None or (at_switch >= arrival and not warmed_by_hho):
         return {**base, **empty, "outcome": "not_needed", "temperature_at_switch": at_switch}
 
     def heating(ts, factor=1.0):
@@ -103,7 +109,6 @@ def score_start(record, tolerance=0.3):
         need = climb(goal, temp, tolerance)
         return delay + mpk * need * factor if need > 0 else 0.0
 
-    es, early, censored = evohome_start(samples, schedule_target, switch, hho_commanded)
     reached = reached_at([s for s in samples if s[0] >= es], arrival)
     actual = None if reached is None else max(0, _minutes(reached, es))
     predicted = heating(es)
@@ -142,13 +147,22 @@ def score_start(record, tolerance=0.3):
 
 
 def rolling(scores):
-    """Median model error (minutes, absolute) and Evohome lateness over scored records."""
+    """Median model error (minutes, absolute) and lateness, HHO's own starts kept apart."""
     # Scores from before 0.10.2 have no outcome and used a different goal; leave them out.
     scores = [s for s in scores if s.get("outcome") not in (None, "not_needed")]
     errors = [abs(s["model_error_min"]) for s in scores if s.get("model_error_min") is not None]
-    late = [s["evohome_lateness_min"] for s in scores if s.get("evohome_lateness_min") is not None]
+    late, own = (
+        [
+            s["evohome_lateness_min"]
+            for s in scores
+            if s.get("evohome_lateness_min") is not None and bool(s.get("hho_commanded")) is hho
+        ]
+        for hho in (False, True)
+    )
     return {
         "scored": len(scores),
         "median_model_error_min": round(statistics.median(errors), 1) if errors else None,
         "median_evohome_lateness_min": round(statistics.median(late), 1) if late else None,
+        # Negative: ready before the switchpoint.
+        "median_hho_lateness_min": round(statistics.median(own), 1) if own else None,
     }

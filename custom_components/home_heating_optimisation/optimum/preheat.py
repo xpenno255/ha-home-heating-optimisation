@@ -3,7 +3,8 @@
 A plan says when a room should start warming so that it reaches its goal at the
 switchpoint, at a gentle flow. The straight-line trajectory (after the room's dead time)
 is the yardstick the room is judged against while it warms. Hot water outranks space
-heating, so a start that would run into the next scheduled charge moves to its end.
+heating, so a start just before the next scheduled charge moves to its end; one with useful
+heating time before the charge does not wait for it.
 
 Time is injected: nothing here reads the clock.
 """
@@ -21,6 +22,8 @@ MIN_CHARGES = 3
 MAX_CHARGES = 10
 # Observed charges outside this range are a glitch (a flickering relay, a stuck flag).
 CHARGE_RANGE = (5, 180)
+# A pre-heat with this long to heat (after its dead time) before a charge does not wait for it.
+USEFUL_HEATING_MINUTES = 30
 
 # The model already learns from pulsed heat. Cover only repeated, long pauses
 # near the deadline that exceed the time the model has already allowed.
@@ -128,6 +131,12 @@ class PreheatPlan:
     # from a room which subsequently slipped below the band before the rise.
     lost_band: bool = False
     recovering: bool = False
+    # The start was kept although a hot water charge is scheduled before the switchpoint.
+    charge_ahead: bool = False
+    # The room's model the plan was made with, and the stored extra lead at the time
+    # (``lead_bias_minutes`` is what was used: see ``carried_lead``).
+    model: dict | None = None
+    learnt_bias_minutes: float | None = None
 
     @staticmethod
     def recovery_threshold(tolerance):
@@ -206,6 +215,9 @@ class PreheatPlan:
             "capture": self.capture,
             "interrupted": self.interrupted,
             "dhw_held": self.dhw_held,
+            "charge_ahead": self.charge_ahead,
+            "model": self.model,
+            "learnt_bias_minutes": self.learnt_bias_minutes,
         }
 
     @classmethod
@@ -242,6 +254,9 @@ class PreheatPlan:
             capture=raw.get("capture") if isinstance(raw.get("capture"), dict) else None,
             interrupted=bool(raw.get("interrupted")),
             dhw_held=bool(raw.get("dhw_held")),
+            charge_ahead=bool(raw.get("charge_ahead")),
+            model=raw.get("model") if isinstance(raw.get("model"), dict) else None,
+            learnt_bias_minutes=raw.get("learnt_bias_minutes"),
         )
 
     def start(self, now, temp, reason="planned", margin_minutes=0):
@@ -361,8 +376,8 @@ def held_back(plan) -> bool:
 
     A hot water charge was running when it was due (``dhw_held``, set at the time and
     kept, so a charge that ended a minute later still counts), it began while one was
-    running (the start reasons other than ``planned``), or it began late for any other
-    reason. How the room then arrived says nothing about the plan.
+    running or with one still to come (the start reasons other than ``planned``), or it
+    began late for any other reason. How the room then arrived says nothing about the plan.
     """
     return (
         plan.dhw_held
@@ -448,6 +463,21 @@ def learn_lead(bias, error_minutes, gain, lesson="") -> float:
     return round(after, 1)
 
 
+def carried_lead(bias, minutes, minutes_then) -> float:
+    """The extra lead to use now that the room's model may have changed.
+
+    ``bias`` was learnt on top of one model, which would allow ``minutes_then`` for this
+    warm-up; today's model allows ``minutes``. What was right was their sum, so that is kept:
+    a model that has since learnt it needs longer does not have the extra lead added on top
+    again, and one that has become quicker does not start the room later at a stroke. A
+    slower model may bring the start forward by up to ``LEAD_STEP_MAX``. The next arrival
+    then teaches the extra lead afresh, against today's model.
+    """
+    before = minutes_then + bias
+    total = min(max(minutes + min(bias, 0.0), before), before + LEAD_STEP_MAX)
+    return round(min(LEAD_BIAS_MAX, total - minutes), 1)
+
+
 @dataclass(frozen=True)
 class PreheatRoom:
     """A room that is pre-heating now, as the boiler side needs to see it."""
@@ -515,18 +545,34 @@ def charge_length(durations):
     return statistics.median(recent)
 
 
-def avoid_charge(start_at, switch_at, lead_minutes, dhw_on, charge_minutes):
+def heats_before_charge(start_at, switch_at, dhw_on, delay_minutes=0.0):
+    """Whether a start has useful heating time before a charge due before the switchpoint.
+
+    Useful: ``USEFUL_HEATING_MINUTES`` left after the room's dead time. Such a pre-heat
+    begins when planned and carries on through the charge, like any other under way.
+    """
+    if dhw_on is None or dhw_on >= switch_at:
+        return False
+    return dhw_on - start_at >= timedelta(minutes=delay_minutes + USEFUL_HEATING_MINUTES)
+
+
+def avoid_charge(start_at, switch_at, lead_minutes, dhw_on, charge_minutes, delay_minutes=0.0):
     """``(start, late_risk_minutes)`` with the start moved past a charge it would overlap.
 
     The window from the start to the switchpoint overlaps the charge when the start is
     before the charge ends and the charge starts before the switchpoint. Late risk is how
-    far past the switchpoint the room would then arrive (0 when still on time).
+    far past the switchpoint the room would then arrive (0 when still on time). A start with
+    useful heating time before the charge stays; the charge may then cost its own length.
     """
     if dhw_on is None:
         return start_at, 0
     charge_end = dhw_on + timedelta(minutes=charge_minutes)
     if not (start_at < charge_end and dhw_on < switch_at):
         return start_at, 0
+    if heats_before_charge(start_at, switch_at, dhw_on, delay_minutes):
+        lost = (min(charge_end, switch_at) - dhw_on).total_seconds() / 60
+        arrives = start_at + timedelta(minutes=lead_minutes + lost)
+        return start_at, max(0, math.ceil((arrives - switch_at).total_seconds() / 60))
     late = math.ceil(
         (charge_end + timedelta(minutes=lead_minutes) - switch_at).total_seconds() / 60
     )

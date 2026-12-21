@@ -1,19 +1,20 @@
-"""Shadow optimum start / stop: predict, journal and score; never touch a device.
+"""Warm-up learning and the pre-heat planner that acts on it.
 
-The only service this calls is ``weather.get_forecasts`` (read-only). It does not use
-the control-edit path, so enabling it never changes any controller's mode. Open
-scoring records live in memory only; scored results and fitted models are kept in a
-private store so a restart loses at most the morning in progress.
+It learns how fast each room warms (``learning``, ``model``) and predicts when it must
+start to be at its goal by the next upward switchpoint, and when heating could stop before
+a downward one. With the pre-heat option on it keeps one plan per room for that switchpoint
+(``preheat``), decides when it starts, and learns from how each one turned out.
 
-With the pre-heat option on it also keeps one plan per room for the next upward
-switchpoint (see ``preheat``). It still never writes: the room controller reads the plan
-through ``Optimum.preheat`` and decides for itself whether to act on it. The plan is kept
-in the store so a restart in the middle of a warm-up carries on.
+Nothing here writes to a device, but in ``active`` mode its plans drive the heating: the
+room controllers and the boiler side read them through ``Optimum.preheat`` and act on them.
+The only service it calls is ``weather.get_forecasts`` (read-only). Plans, learnt leads,
+warm-ups and fitted models are kept in a private store, so a restart in the middle of a
+warm-up carries on; open prediction-scoring records live in memory only.
 """
 
 import asyncio
 import logging
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from datetime import timedelta
 
 from homeassistant.core import callback
@@ -43,9 +44,11 @@ from .preheat import (
     PreheatPlan,
     avoid_charge,
     boiler_gap_minutes,
+    carried_lead,
     charge_length,
     dhw_wait_deadline,
     finalise_capture,
+    heats_before_charge,
     lead_lesson,
     learn_lead,
     next_dhw_on,
@@ -84,6 +87,27 @@ SCHEMA = 1
 STORE_SUFFIX = "optimum"
 
 
+# Key part, in place of a switch time, for the model a room had before 0.41.
+BASELINE = "*"
+
+
+def _known(cls, raw):
+    """The fields of ``raw`` that ``cls`` has: a later version may have stored more."""
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in raw.items() if k in names}
+
+
+def _model_in(raw):
+    """A stored ``RoomModel``, or None when it is missing or unusable."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        model = RoomModel(**_known(RoomModel, raw))
+    except TypeError:
+        return None
+    return model if _number(model.minutes_per_k) is not None else None
+
+
 def _iso(value):
     return value.isoformat() if value is not None else None
 
@@ -97,6 +121,8 @@ class Optimum:
         self.preheat_last = {}  # room id -> summary of its last scored pre-heat
         # "room id|HH:MM" (local switch time) -> extra lead in minutes learnt from arrivals
         self.lead_bias = {}
+        # The same key -> the room model that lead was learnt on top of (see carried_lead)
+        self.lead_models = {}
         # "room id|plan key" of every pre-heat already scored
         self.scored_keys = []
         # Stored events held duplicates when loaded: the fits shown predate the clean-up
@@ -141,30 +167,42 @@ class Optimum:
             return
         try:
             data = await self._store.async_load()
-            if isinstance(data, dict):
-                self.scores = [s for s in data.get("scores", []) if isinstance(s, dict)][
-                    -MAX_SCORES:
-                ]
-                for room_id, raw in (data.get("fits") or {}).items():
-                    model = raw.get("model")
-                    self.fits[room_id] = RoomFit(
-                        **{**raw, "model": RoomModel(**model) if model else None}
-                    )
-                stored = {
-                    k: [e for e in v if isinstance(e, dict)]
-                    for k, v in (data.get("events") or {}).items()
-                    if isinstance(v, list)
-                }
-                self.events = {k: dedup_events(v)[-KEEP_EVENTS:] for k, v in stored.items()}
-                self.refit_pending = any(len(self.events[k]) != len(v) for k, v in stored.items())
-                if self.refit_pending:
-                    # The stored fits were built with the duplicates in: rebuild them at
-                    # the next step rather than when the hourly pass comes round.
-                    self.learned_at = None
-                self._load_preheat(data)
         except Exception:  # noqa: BLE001 - a bad store only costs the learned models
             LOGGER.warning("Optimum store unreadable; learning again", exc_info=True)
-            self.fits, self.events, self.scores = {}, {}, []
+            return
+        if not isinstance(data, dict):
+            return
+        # Each section on its own: the next save writes them all back, so one that cannot be
+        # read must not take the others with it.
+        for load in (self._load_scores, self._load_fits, self._load_events, self._load_preheat):
+            try:
+                load(data)
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("Part of the optimum store is unreadable", exc_info=True)
+
+    def _load_scores(self, data):
+        self.scores = [s for s in data.get("scores") or [] if isinstance(s, dict)][-MAX_SCORES:]
+
+    def _load_fits(self, data):
+        for room_id, raw in (data.get("fits") or {}).items():
+            try:
+                self.fits[room_id] = RoomFit(
+                    **{**_known(RoomFit, raw), "model": _model_in(raw.get("model"))}
+                )
+            except Exception:  # noqa: BLE001 - rebuilt from the events at the next pass
+                LOGGER.debug("Optimum fit for %s unreadable", room_id)
+
+    def _load_events(self, data):
+        stored = {
+            k: [e for e in v if _event_ok(e)]
+            for k, v in (data.get("events") or {}).items()
+            if isinstance(v, list)
+        }
+        self.events = {k: dedup_events(v)[-KEEP_EVENTS:] for k, v in stored.items()}
+        # The stored fits were built with the duplicates in: the first step rebuilds them.
+        self.refit_pending = any(len(self.events[k]) != len(v) for k, v in stored.items())
+        if self.refit_pending:
+            self.learned_at = None
 
     def _load_preheat(self, data):
         for room_id, raw in (data.get("plans") or {}).items():
@@ -183,6 +221,16 @@ class Optimum:
             for k, v in (data.get("lead_bias") or {}).items()
             if isinstance(v, (int, float))
         }
+        models = data.get("lead_models")
+        if isinstance(models, dict):
+            self.lead_models = {str(k): m for k, v in models.items() if (m := _model_in(v))}
+        else:
+            # Saved before 0.41: every learnt lead belongs to the model stored beside it.
+            self.lead_models = {
+                f"{room_id}|{BASELINE}": fit.model
+                for room_id, fit in self.fits.items()
+                if fit.model
+            }
         for room_id, raw in (data.get("finishing") or {}).items():
             try:
                 self.finishing[room_id] = PreheatPlan.from_dict(raw)
@@ -243,6 +291,7 @@ class Optimum:
             # What arrivals have taught and which pre-heats it came from go in one
             # document, so neither can be saved without the other.
             "lead_bias": self.lead_bias,
+            "lead_models": {k: asdict(v) for k, v in self.lead_models.items()},
             "finishing": {k: v.to_dict() for k, v in self.finishing.items()},
             "earlier": {k: [v.to_dict() for v in plans] for k, plans in self.earlier.items()},
             "scored_keys": self.scored_keys[-MAX_SCORED_KEYS:],
@@ -406,7 +455,6 @@ class Optimum:
                 return
             try:
                 await self._step(now or dt_util.utcnow())
-                self.last_error = None
             except Exception as err:  # noqa: BLE001 - never let a shadow feature break the runtime
                 self.last_error = f"{type(err).__name__}: {err}"
                 LOGGER.warning("Optimum step failed", exc_info=True)
@@ -426,10 +474,16 @@ class Optimum:
         self.outdoor_source = source
         self.latest = {}
         self._boiler_gaps.clear()
+        failed = None
         for room_id, c in controls.rooms.items():
             if c.data is None:
                 continue
-            changed |= self._room(now, room_id, c, outdoor_at, source, current)
+            try:
+                changed |= self._room(now, room_id, c, outdoor_at, source, current)
+            except Exception as err:  # noqa: BLE001 - one room must not stop the others' plans
+                failed = f"{room_id}: {type(err).__name__}: {err}"
+                LOGGER.warning("Optimum step failed for room %s", room_id, exc_info=True)
+        self.last_error = failed
         changed |= self._dirty
         self._dirty = False
         if changed:
@@ -485,9 +539,12 @@ class Optimum:
         }
         observations = list(self.analytics.store.observations)
         zones = list(self.heating.controls.rooms)
-        self.fits, self.events = await self.hass.async_add_executor_job(
+        fits, events = await self.hass.async_add_executor_job(
             fit_all, observations, zones, params, self.events, now.timestamp()
         )
+        # A room that could not be fitted this time keeps what it had.
+        self.fits = {**self.fits, **fits}
+        self.events = {**self.events, **events}
         self.refit_pending = False
         await self._save()
 
@@ -605,7 +662,22 @@ class Optimum:
                 prediction=pred,
             )
             view["start"] = rec
-            self._plan(now, room_id, pred, switch_at, next_sp, goal, temp, view)
+
+            def minutes_with(then):
+                """What ``then``, another model of this room, would allow for this warm-up."""
+                return predict_start(
+                    now,
+                    switch_at,
+                    goal,
+                    temp,
+                    then,
+                    outdoor_at,
+                    self.cfg["boost_flow"],
+                    params,
+                    plan_flow=self.pcfg["plan_flow"],
+                ).heating_minutes
+
+            self._plan(now, room_id, pred, switch_at, next_sp, goal, temp, model, minutes_with)
         elif current_sp - next_sp >= MIN_STEP_K and fit.coast_rate is not None:
             stop = predict_stop(switch_at, fit.coast_rate, self.cfg["coast_drop"], max_lead)
             key = int(switch_at.timestamp())
@@ -799,7 +871,7 @@ class Optimum:
         extra = min(MAX_GAP_LEAD_MIN, self._boiler_gaps[switch_at] - covered)
         return max(0.0, round(min(extra, self.max_lead_minutes - pred.lead_minutes - bias), 1))
 
-    def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, view):
+    def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, model, minutes_with):
         """Keep the room's plan for this switchpoint current until it has started."""
         if self.preheat_mode == "off":
             return
@@ -816,7 +888,12 @@ class Optimum:
         # Earlier arrivals at this time of day move the start: earlier for a room that
         # was short at the switchpoint, later for one that was over. Never past the
         # longest lead, never later than a minute before the switchpoint.
-        bias = self._lead_bias(room_id, switch_at)
+        learnt = self._lead_bias(room_id, switch_at)
+        then = self._lead_model(room_id, switch_at)
+        bias = learnt
+        if then is not None and then != model and self.pcfg.get("arrival_gain"):
+            bias = carried_lead(learnt, pred.heating_minutes, minutes_with(then))
+        dhw_on = self._dhw_on()
         gap_lead = self._gap_lead(switch_at, pred, bias)
         biased = pred.start_at - timedelta(minutes=bias + gap_lead)
         biased = max(biased, switch_at - timedelta(minutes=self.max_lead_minutes))
@@ -825,8 +902,9 @@ class Optimum:
             biased,
             switch_at,
             pred.lead_minutes,
-            self._dhw_on(),
+            dhw_on,
             charge_length(self.dhw_charges),
+            pred.delay_minutes,
         )
         late = max(late, pred.late_minutes)
         same = old if old is not None and old.key == key else None
@@ -853,6 +931,9 @@ class Optimum:
             # What has already happened to this pre-heat stays with it as its plan moves.
             dhw_held=same.dhw_held if same else False,
             interrupted=same.interrupted if same else False,
+            charge_ahead=heats_before_charge(start_at, switch_at, dhw_on, pred.delay_minutes),
+            model=asdict(model),
+            learnt_bias_minutes=learnt,
         )
         if not plan.planned_journaled:
             plan = replace(plan, planned_journaled=True)
@@ -967,7 +1048,7 @@ class Optimum:
         if plan is None or now >= plan.switch_at or self._passive():
             return None
         if not plan.started and now >= plan.start_at:
-            reason = "planned"
+            reason = "before_charge" if plan.charge_ahead else "planned"
             if self._dhw_blocking():
                 if not plan.dhw_held:
                     # Remembered from now on: the charge may be over within the minute.
@@ -1019,6 +1100,12 @@ class Optimum:
             return 0.0
         return float(self.lead_bias.get(self._lead_key(room_id, switch_at), 0.0))
 
+    def _lead_model(self, room_id, switch_at):
+        """The model the learnt lead for this room and time of day belongs to, if known."""
+        return self.lead_models.get(self._lead_key(room_id, switch_at)) or self.lead_models.get(
+            f"{room_id}|{BASELINE}"
+        )
+
     def set_lead(self, room_id, time_of_day, minutes) -> dict:
         """Set the extra lead for one room's warm-up at one time of day, by hand.
 
@@ -1029,6 +1116,10 @@ class Optimum:
         before = float(self.lead_bias.get(key, 0.0))
         after = round(max(LEAD_BIAS_MIN, min(LEAD_BIAS_MAX, float(minutes))), 1)
         self.lead_bias[key] = after
+        fit = self.fits.get(room_id)
+        if fit is not None and fit.model is not None:
+            # What is set by hand is meant on top of today's plan.
+            self.lead_models[key] = fit.model
         data = {"time_of_day": time_of_day, "before_minutes": before, "lead_bias_minutes": after}
         self._preheat_event("lead_set", room_id, data)
         self._save_soon()
@@ -1047,9 +1138,16 @@ class Optimum:
         scored = f"{room_id}|{plan.key}"
         before = float(self.lead_bias.get(key, 0.0))
         after = before
+        model = _model_in(plan.model)
+        # The lead this pre-heat ran with, unless it has been set by hand since.
+        carried = model is not None and plan.learnt_bias_minutes == before
         if scored not in self.scored_keys:
             if self.preheat_mode == "active":
-                after = learn_lead(before, error, gain, lesson)
+                if error is not None and gain > 0 and carried:
+                    after = learn_lead(plan.lead_bias_minutes, error, gain, lesson)
+                    self.lead_models[key] = model
+                else:
+                    after = learn_lead(before, error, gain, lesson)
             self.scored_keys = [*self.scored_keys, scored][-MAX_SCORED_KEYS:]
             self._dirty = True
         if after != before:
@@ -1324,3 +1422,10 @@ def _number(value):
     except TypeError, ValueError:
         return None
     return number if number == number and abs(number) != float("inf") else None
+
+
+def _event_ok(event):
+    """A stored warm-up with the figures every fit needs."""
+    return isinstance(event, dict) and all(
+        isinstance(event.get(k), (int, float)) for k in ("start", "deficit", "minutes")
+    )
