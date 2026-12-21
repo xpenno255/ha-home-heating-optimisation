@@ -133,10 +133,11 @@ class PreheatPlan:
     recovering: bool = False
     # The start was kept although a hot water charge is scheduled before the switchpoint.
     charge_ahead: bool = False
-    # The room's model the plan was made with, and the stored extra lead at the time
-    # (``lead_bias_minutes`` is what was used: see ``carried_lead``).
-    model: dict | None = None
+    # While the room's model of 0.40 hands over to today's (see ``carried_lead``): the stored
+    # extra lead when this was planned, and what each model allowed for this warm-up.
     learnt_bias_minutes: float | None = None
+    model_minutes: float | None = None
+    model_minutes_then: float | None = None
 
     @staticmethod
     def recovery_threshold(tolerance):
@@ -216,8 +217,9 @@ class PreheatPlan:
             "interrupted": self.interrupted,
             "dhw_held": self.dhw_held,
             "charge_ahead": self.charge_ahead,
-            "model": self.model,
             "learnt_bias_minutes": self.learnt_bias_minutes,
+            "model_minutes": self.model_minutes,
+            "model_minutes_then": self.model_minutes_then,
         }
 
     @classmethod
@@ -255,8 +257,9 @@ class PreheatPlan:
             interrupted=bool(raw.get("interrupted")),
             dhw_held=bool(raw.get("dhw_held")),
             charge_ahead=bool(raw.get("charge_ahead")),
-            model=raw.get("model") if isinstance(raw.get("model"), dict) else None,
             learnt_bias_minutes=raw.get("learnt_bias_minutes"),
+            model_minutes=raw.get("model_minutes"),
+            model_minutes_then=raw.get("model_minutes_then"),
         )
 
     def start(self, now, temp, reason="planned", margin_minutes=0):
@@ -295,6 +298,8 @@ EARLY_ARRIVAL_MINUTES = 10.0
 LEAD_BIAS_MIN = -30.0
 LEAD_BIAS_MAX = 60.0
 LEAD_STEP_MAX = 20.0
+# How much of the way from the model of 0.40 to today's each arrival takes a learnt lead.
+HANDOVER_STEP = 0.25
 
 
 # Capturing the temperature at the switchpoint. Reports are kept only inside this window
@@ -463,17 +468,24 @@ def learn_lead(bias, error_minutes, gain, lesson="") -> float:
     return round(after, 1)
 
 
-def carried_lead(bias, minutes, minutes_then) -> float:
-    """The extra lead to use now that the room's model may have changed.
+def handover_minutes(minutes, minutes_then, share) -> float:
+    """What the room's model allows for a warm-up, part way from an old model to a new one."""
+    return (1 - share) * minutes_then + share * minutes
 
-    ``bias`` was learnt on top of one model, which would allow ``minutes_then`` for this
-    warm-up; today's model allows ``minutes``. What was right was their sum, so that is kept:
-    a model that has since learnt it needs longer does not have the extra lead added on top
+
+def carried_lead(bias, minutes, minutes_then, share=0.0) -> float:
+    """The extra lead to use while a new model takes over from the one it was learnt on.
+
+    ``bias`` was learnt on top of a model which would allow ``minutes_then`` for this
+    warm-up; today's allows ``minutes``. What was right was their sum, so that is kept: a
+    model that has since learnt it needs longer does not have the extra lead added on top
     again, and one that has become quicker does not start the room later at a stroke. A
-    slower model may bring the start forward by up to ``LEAD_STEP_MAX``. The next arrival
-    then teaches the extra lead afresh, against today's model.
+    slower model may bring the start forward by up to ``LEAD_STEP_MAX``.
+
+    ``share`` is how far the handover has come: each arrival that teaches anything takes it
+    ``HANDOVER_STEP`` further, and at 1 the extra lead rests on today's model alone.
     """
-    before = minutes_then + bias
+    before = handover_minutes(minutes, minutes_then, share) + bias
     total = min(max(minutes + min(bias, 0.0), before), before + LEAD_STEP_MAX)
     return round(min(LEAD_BIAS_MAX, total - minutes), 1)
 

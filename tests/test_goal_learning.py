@@ -1,7 +1,7 @@
 """Warm-ups learnt from the room's own goal, and how learnt leads survive a changed model."""
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -176,13 +176,20 @@ def test_carried_lead(bias, now, then, expected):
     assert carried_lead(bias, now, then) == expected
 
 
+def test_a_carried_lead_passes_over_to_the_new_model_by_shares():
+    # 90 minutes were right: 60 from the old model and 30 learnt. Today's model says 80.
+    assert carried_lead(30.0, 80.0, 60.0, 0.0) == 10.0
+    assert carried_lead(20.0, 80.0, 60.0, 0.5) == 10.0
+    assert carried_lead(10.0, 80.0, 60.0, 1.0) == 10.0
+
+
 async def upgraded(hass, controlled, freezer, lead):  # noqa: F811
     """A planner that has learnt ``lead`` on top of its present model."""
     heating, controls, _ = await ready(hass, controlled, freezer, "active")
     optimum = heating.optimum
     plan = optimum.plans.pop("study")
     optimum.lead_bias = {optimum._lead_key("study", SWITCH): lead}
-    optimum.lead_models = {"study|*": optimum.fits["study"].model}
+    optimum.models_before = {"study": optimum.fits["study"].model}
     return heating, optimum, plan
 
 
@@ -209,9 +216,20 @@ async def test_a_slower_model_does_not_add_to_the_lead_that_made_up_for_it(
     )
     learnt = optimum._learn_lead("study", done)
     assert learnt["lead_error_minutes"] > 0
+    # Four such arrivals hand over to today's model; each keeps the start this one had, plus
+    # what it taught.
     key = optimum._lead_key("study", SWITCH)
-    assert optimum.lead_models[key] == slower
-    assert after.lead_bias_minutes < optimum.lead_bias[key] <= after.lead_bias_minutes + 20
+    assert optimum.handover == {key: 0.25}
+    del optimum.plans["study"]
+    await optimum.step()
+    again = optimum.plans["study"]
+    earlier = (after.start_at - again.start_at).total_seconds() / 60
+    assert earlier == pytest.approx(min(20, learnt["lead_error_minutes"] / 2), abs=0.2)
+    optimum.handover[key] = 1.0
+    del optimum.plans["study"]
+    await optimum.step()
+    done = optimum.plans["study"]
+    assert done.lead_bias_minutes == optimum.lead_bias[key] and done.model_minutes_then is None
     heating.analytics = None
 
 
@@ -239,7 +257,7 @@ async def test_an_older_store_ties_its_leads_to_the_model_beside_them(hass, cont
     heating, _, _ = await ready(hass, controlled, freezer, "active")
     optimum = heating.optimum
     document = json.loads(json.dumps(optimum._document()))
-    del document["lead_models"]
+    del document["models_before"], document["handover"]
     document["lead_bias"] = {"study|07:00": 12.0}
     # A later version's extra field must not cost the room its learning, nor another
     # section's fault the rest.
@@ -256,9 +274,16 @@ async def test_an_older_store_ties_its_leads_to_the_model_beside_them(hass, cont
     model = optimum.fits["study"].model
     assert again.fits["study"].model == model and again.lead_bias == {"study|07:00": 12.0}
     assert again.events == optimum.events and again.plans.keys() == optimum.plans.keys()
-    assert again._lead_model("study", SWITCH) == model
-    # Written back, and read by the next start, the tie is kept.
-    assert json.loads(json.dumps(again._document()))["lead_models"]["study|*"] == asdict(model)
+    assert again.models_before == {"study": model} and again.handover == {}
+    # Written back, and read by the next start, the tie is kept as the room's model moves on.
+    again.handover = {"study|07:00": 0.5}
+    document.update(json.loads(json.dumps(again._document())))
+    document["fits"]["study"]["model"]["minutes_per_k"] = 99.0
+    third = type(optimum)(hass, optimum.entry, heating)
+    third._store.async_load = load
+    await third.initialise()
+    assert third.models_before == {"study": model} and third.handover == {"study|07:00": 0.5}
+    assert third.fits["study"].model.minutes_per_k == 99.0
     heating.analytics = None
 
 

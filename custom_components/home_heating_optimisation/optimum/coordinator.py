@@ -37,6 +37,7 @@ from .policy import optimum_config
 from .preheat import (
     CAPTURE_WINDOW,
     CHARGE_RANGE,
+    HANDOVER_STEP,
     LEAD_BIAS_MAX,
     LEAD_BIAS_MIN,
     MAX_CHARGES,
@@ -48,6 +49,7 @@ from .preheat import (
     charge_length,
     dhw_wait_deadline,
     finalise_capture,
+    handover_minutes,
     heats_before_charge,
     lead_lesson,
     learn_lead,
@@ -87,10 +89,6 @@ SCHEMA = 1
 STORE_SUFFIX = "optimum"
 
 
-# Key part, in place of a switch time, for the model a room had before 0.41.
-BASELINE = "*"
-
-
 def _known(cls, raw):
     """The fields of ``raw`` that ``cls`` has: a later version may have stored more."""
     names = {f.name for f in fields(cls)}
@@ -121,8 +119,10 @@ class Optimum:
         self.preheat_last = {}  # room id -> summary of its last scored pre-heat
         # "room id|HH:MM" (local switch time) -> extra lead in minutes learnt from arrivals
         self.lead_bias = {}
-        # The same key -> the room model that lead was learnt on top of (see carried_lead)
-        self.lead_models = {}
+        # room id -> the model its leads were learnt on top of before 0.41, and per lead how
+        # far today's model has taken over from it, 0 to 1 (see carried_lead)
+        self.models_before = {}
+        self.handover = {}
         # "room id|plan key" of every pre-heat already scored
         self.scored_keys = []
         # Stored events held duplicates when loaded: the fits shown predate the clean-up
@@ -221,16 +221,18 @@ class Optimum:
             for k, v in (data.get("lead_bias") or {}).items()
             if isinstance(v, (int, float))
         }
-        models = data.get("lead_models")
+        models = data.get("models_before")
         if isinstance(models, dict):
-            self.lead_models = {str(k): m for k, v in models.items() if (m := _model_in(v))}
+            self.models_before = {str(k): m for k, v in models.items() if (m := _model_in(v))}
+            self.handover = {
+                str(k): min(1.0, max(0.0, share))
+                for k, v in (data.get("handover") or {}).items()
+                if (share := _number(v)) is not None
+            }
         else:
             # Saved before 0.41: every learnt lead belongs to the model stored beside it.
-            self.lead_models = {
-                f"{room_id}|{BASELINE}": fit.model
-                for room_id, fit in self.fits.items()
-                if fit.model
-            }
+            self.models_before = {k: fit.model for k, fit in self.fits.items() if fit.model}
+            self.handover = {}
         for room_id, raw in (data.get("finishing") or {}).items():
             try:
                 self.finishing[room_id] = PreheatPlan.from_dict(raw)
@@ -291,7 +293,8 @@ class Optimum:
             # What arrivals have taught and which pre-heats it came from go in one
             # document, so neither can be saved without the other.
             "lead_bias": self.lead_bias,
-            "lead_models": {k: asdict(v) for k, v in self.lead_models.items()},
+            "models_before": {k: asdict(v) for k, v in self.models_before.items()},
+            "handover": self.handover,
             "finishing": {k: v.to_dict() for k, v in self.finishing.items()},
             "earlier": {k: [v.to_dict() for v in plans] for k, plans in self.earlier.items()},
             "scored_keys": self.scored_keys[-MAX_SCORED_KEYS:],
@@ -677,7 +680,7 @@ class Optimum:
                     plan_flow=self.pcfg["plan_flow"],
                 ).heating_minutes
 
-            self._plan(now, room_id, pred, switch_at, next_sp, goal, temp, model, minutes_with)
+            self._plan(now, room_id, pred, switch_at, next_sp, goal, temp, minutes_with)
         elif current_sp - next_sp >= MIN_STEP_K and fit.coast_rate is not None:
             stop = predict_stop(switch_at, fit.coast_rate, self.cfg["coast_drop"], max_lead)
             key = int(switch_at.timestamp())
@@ -871,7 +874,7 @@ class Optimum:
         extra = min(MAX_GAP_LEAD_MIN, self._boiler_gaps[switch_at] - covered)
         return max(0.0, round(min(extra, self.max_lead_minutes - pred.lead_minutes - bias), 1))
 
-    def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, model, minutes_with):
+    def _plan(self, now, room_id, pred, switch_at, next_sp, goal, temp, minutes_with):
         """Keep the room's plan for this switchpoint current until it has started."""
         if self.preheat_mode == "off":
             return
@@ -889,10 +892,12 @@ class Optimum:
         # was short at the switchpoint, later for one that was over. Never past the
         # longest lead, never later than a minute before the switchpoint.
         learnt = self._lead_bias(room_id, switch_at)
-        then = self._lead_model(room_id, switch_at)
-        bias = learnt
-        if then is not None and then != model and self.pcfg.get("arrival_gain"):
-            bias = carried_lead(learnt, pred.heating_minutes, minutes_with(then))
+        bias, allowed_then = learnt, None
+        share = self.handover.get(self._lead_key(room_id, switch_at), 0.0)
+        before = self.models_before.get(room_id)
+        if before is not None and share < 1 and self.pcfg.get("arrival_gain"):
+            allowed_then = minutes_with(before)
+            bias = carried_lead(learnt, pred.heating_minutes, allowed_then, share)
         dhw_on = self._dhw_on()
         gap_lead = self._gap_lead(switch_at, pred, bias)
         biased = pred.start_at - timedelta(minutes=bias + gap_lead)
@@ -932,8 +937,9 @@ class Optimum:
             dhw_held=same.dhw_held if same else False,
             interrupted=same.interrupted if same else False,
             charge_ahead=heats_before_charge(start_at, switch_at, dhw_on, pred.delay_minutes),
-            model=asdict(model),
             learnt_bias_minutes=learnt,
+            model_minutes=pred.heating_minutes,
+            model_minutes_then=allowed_then,
         )
         if not plan.planned_journaled:
             plan = replace(plan, planned_journaled=True)
@@ -1100,12 +1106,6 @@ class Optimum:
             return 0.0
         return float(self.lead_bias.get(self._lead_key(room_id, switch_at), 0.0))
 
-    def _lead_model(self, room_id, switch_at):
-        """The model the learnt lead for this room and time of day belongs to, if known."""
-        return self.lead_models.get(self._lead_key(room_id, switch_at)) or self.lead_models.get(
-            f"{room_id}|{BASELINE}"
-        )
-
     def set_lead(self, room_id, time_of_day, minutes) -> dict:
         """Set the extra lead for one room's warm-up at one time of day, by hand.
 
@@ -1116,10 +1116,7 @@ class Optimum:
         before = float(self.lead_bias.get(key, 0.0))
         after = round(max(LEAD_BIAS_MIN, min(LEAD_BIAS_MAX, float(minutes))), 1)
         self.lead_bias[key] = after
-        fit = self.fits.get(room_id)
-        if fit is not None and fit.model is not None:
-            # What is set by hand is meant on top of today's plan.
-            self.lead_models[key] = fit.model
+        self.handover[key] = 1.0  # what is set by hand is meant on top of today's model
         data = {"time_of_day": time_of_day, "before_minutes": before, "lead_bias_minutes": after}
         self._preheat_event("lead_set", room_id, data)
         self._save_soon()
@@ -1138,16 +1135,18 @@ class Optimum:
         scored = f"{room_id}|{plan.key}"
         before = float(self.lead_bias.get(key, 0.0))
         after = before
-        model = _model_in(plan.model)
-        # The lead this pre-heat ran with, unless it has been set by hand since.
-        carried = model is not None and plan.learnt_bias_minutes == before
+        # Not when the lead has been set by hand since this was planned.
+        handing_over = plan.model_minutes_then is not None and plan.learnt_bias_minutes == before
         if scored not in self.scored_keys:
             if self.preheat_mode == "active":
-                if error is not None and gain > 0 and carried:
-                    after = learn_lead(plan.lead_bias_minutes, error, gain, lesson)
-                    self.lead_models[key] = model
-                else:
-                    after = learn_lead(before, error, gain, lesson)
+                ran_with = before
+                if error is not None and gain > 0 and handing_over:
+                    # The same start as this one had, put in terms of the next step's model.
+                    share = min(1.0, self.handover.get(key, 0.0) + HANDOVER_STEP)
+                    allowed = handover_minutes(plan.model_minutes, plan.model_minutes_then, share)
+                    ran_with = plan.model_minutes + plan.lead_bias_minutes - allowed
+                    self.handover[key] = share
+                after = learn_lead(ran_with, error, gain, lesson)
             self.scored_keys = [*self.scored_keys, scored][-MAX_SCORED_KEYS:]
             self._dirty = True
         if after != before:
