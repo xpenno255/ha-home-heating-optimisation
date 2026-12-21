@@ -294,10 +294,10 @@ async def test_interrupted_import_leaves_store_and_legacy_untouched(
     entry = await start(hass, config, tmp_path)
     store = entry.runtime_data.analytics.store
     await store.save()
-    key = store.backend.key
+    key = store.index_store.key
     saved = deepcopy(hass_storage[key])
     adjustments = deepcopy(store.adjustments)
-    with patch.object(store.backend, "async_save", AsyncMock(side_effect=OSError("disk"))):
+    with patch.object(store.archive_store, "async_save", AsyncMock(side_effect=OSError("disk"))):
         with pytest.raises(HomeAssistantError, match="unchanged"):
             await do_import(hass)
     assert store.imported_eras == []
