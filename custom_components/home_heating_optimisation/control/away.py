@@ -47,6 +47,9 @@ INTEGERS = ("start_minutes", "deep_after_minutes", "resume_minutes")
 # Back in a work zone this long after leaving it: not on the way home after all. Long
 # enough that a phone flickering across the edge of the zone does not swing every target.
 BACK_AT_WORK_MINUTES = 5
+# Someone's whereabouts may go missing this long (a restart, a phone app reloading) before
+# the clock of an empty house starts again. There is no setback meanwhile.
+UNKNOWN_GRACE_MINUTES = 10
 HOME, WORK, OUT = "home", "work", "out"
 UNKNOWN = (None, "", "unknown", "unavailable")
 
@@ -208,13 +211,17 @@ class AwayTracker:
         self._state = load_state(store.get("state") or {})
         self.setback_k = 0.0
         self.status = "off"
+        self._unknown_since: datetime | None = None
         self._stepped_at: datetime | None = None
 
     def _where(self, entity, work_names):
+        """``home``, ``work`` or ``out``; None when unknown, which counts as at home."""
         state = self.hass.states.get(entity)
         value = state.state if state is not None else None
-        if value in UNKNOWN or value == "home":
-            return HOME  # not knowing where someone is counts as at home
+        if value in UNKNOWN:
+            return None
+        if value == "home":
+            return HOME
         return WORK if value.lower() in work_names else OUT
 
     def _work_names(self, zones):
@@ -244,13 +251,25 @@ class AwayTracker:
                 cfg["deep_k"],
                 cfg["resume_minutes"],
             )
-            self._state, self.setback_k, self.status = away_step(before, people, now, params)
+            if self._only_lost_sight(people, now):
+                self.setback_k, self.status = 0.0, "home"
+            else:
+                people = [(p, where or HOME) for p, where in people]
+                self._state, self.setback_k, self.status = away_step(before, people, now, params)
             if self.setback_k and self._visitor(now):
                 self.setback_k, self.status = 0.0, "visitor"
         if self._state != before:
             self._store.set("state", dump_state(self._state))
             self.hass.async_create_task(self._save(), "hho_away_save")
         return self.setback_k
+
+    def _only_lost_sight(self, people, now) -> bool:
+        """True while nobody is known to be home and someone has only just gone missing."""
+        if HOME in (where for _, where in people) or None not in (where for _, where in people):
+            self._unknown_since = None
+            return False
+        self._unknown_since = self._unknown_since or now
+        return (now - self._unknown_since).total_seconds() < UNKNOWN_GRACE_MINUTES * 60
 
     async def _save(self):
         try:
