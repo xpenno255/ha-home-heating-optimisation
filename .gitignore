@@ -25,3 +25,6 @@ dist/
 # Private evaluation material
 private/
 local-data/
+
+# graft local graph cache
+/graft/
