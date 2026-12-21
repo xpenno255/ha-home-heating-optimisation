@@ -7,13 +7,13 @@ from datetime import timedelta
 from uuid import uuid4
 
 import voluptuous as vol
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from ..stopping import async_listen_stop
 from .evidence import (
     FOLLOWUP_INSTRUCTIONS,
     INSTRUCTIONS,
@@ -589,7 +589,7 @@ class Advisor:
     def start(self):
         self.unsubscribers = [
             async_track_time_interval(self.hass, self.schedule, timedelta(minutes=1)),
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop),
+            async_listen_stop(self.hass, self.stop),
         ]
 
     @callback
