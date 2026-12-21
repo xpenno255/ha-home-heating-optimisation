@@ -2,6 +2,59 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.41.0 - safer when something fails, warm-ups learnt from the right target, far less writing to disk
+
+This release follows an independent review of the whole integration. There are no new settings to fill in, and settings, learnt values and history carry over.
+
+### Rooms
+
+- **Braking near the goal.** A warm room whose air is climbing gives up its push before it reaches the goal, so the radiator's stored heat does less overshooting. It uses the room's **Predictive maintenance enabled** switch.
+- Small movements of the goal (0.1 °C, from the comfort offset) no longer restart predictive maintenance or braking. Both also work in a room with no occupancy sensor of its own, using whether anyone is home, and the room report says when its checks are too far apart for them.
+- A room sensor that dies while the room is warming or cooling no longer leaves the room too warm or too cold. Learning of the gap between the two sensors stops after 30 minutes without a sign of life, and the stand-in uses the last gap known to be sound.
+- A sensor that has gone quiet (30 minutes to 3 hours) no longer holds up a window setback or handing the room back to its schedule. When a write is held up, the journal says why.
+- A command that timed out but reached the controller anyway is recognised as HHO's own, not taken for someone turning the dial. A command that shows no effect is sent once more.
+- An early pre-heat takes the away setback into account, and a phone losing its location for less than 10 minutes no longer resets the away timer.
+- When the cloud schedule has not updated for over an hour, the controller's own schedule is used.
+- A room whose checks fail three times running shows `failed` and raises a repair, instead of quietly standing still.
+- Heat spreading no longer builds up while a room is braking.
+
+### Warm-ups
+
+- **Warm-up pace is learnt from the room's own goal.** It was learnt from the zone setpoint, which includes HHO's pushes and, in a room with its own sensor, is in the thermostat's terms. That made some rooms look faster than they are. Fragments of warm-ups after a restart are no longer counted.
+- Leads already learnt are handed over to the new pace across four arrivals, so start times do not jump on the day of the update.
+- A pre-heat with at least 30 minutes of useful heating before a hot water charge starts on time and carries on, instead of waiting for the charge to end.
+- One room's bad data no longer stops planning or learning for the others.
+
+### Boiler and hot water
+
+- **The weekly 60 °C session** can start late if at least 45 minutes remain, repeats a raise that was not confirmed, and raises a repair if it did not complete.
+- Putting the hot water target back to normal is retried until it is confirmed.
+- If the outdoor temperature or the maximum flow goes missing, the flow is held and then worked out from a cautious assumption, instead of being left to the boiler dial. A repair is raised after an hour.
+- A flow target set by hand lasts for the whole hold period, and `hold` really holds. A target or maximum below the heating minimum is respected as "off".
+- A minimum burn period is put back promptly after a restart.
+- Daily energy totals keep what was used across gaps of up to an hour.
+- Removed: the unused hot water return-ceiling option.
+
+### Starting, stopping and safety
+
+- **Heating control starts even when MQTT is late or down.** Before, the whole integration failed to load. MQTT is retried every 10 seconds.
+- Deleting the old integrations HHO replaced no longer blocks control.
+- Renamed entities are followed in every settings section, and a renamed meter keeps its history. Renaming a room is passed on to its controller.
+- **Services that hand over, roll back, import or migrate now need an administrator and `confirm: true`.** `set_preheat_lead`, `reload_house_model` and reports with private details need an administrator. Check any script of your own that calls them.
+- The errors about an "unknown job listener" at shutdown are gone.
+
+### Storage and reports
+
+- **The journal and heating history are kept in daily files that are only added to.** Each save rewrote the whole file, which on the author's system came to about 26 GB a day. Rare events (pre-heats, overrides, hot water) keep their full 30 days however busy the rest is.
+- HHO adds far less to the Home Assistant database: about 60 % less in a simulated day.
+- The scorecard shows the heating gas expected for the day's weather, and splits comfort into "not short" and "over". Days with gaps in the data no longer give a misleading gas figure.
+- The card says when a room is not controlled or its controller is not running, and no longer goes stale in a quiet house.
+- Removed: the per-room analytics sensors (the figures are still in `get_report`) and the room and hot water trials. A trial that is running is put back to normal first.
+
+### Going back
+
+0.40.1 can be reinstalled: its files are left as they were at the update. It will not have what was recorded in between.
+
 ## 0.40.1 - a door closed overnight no longer sets a room back the next morning
 
 - **Fix: doors and windows are followed around the clock.** A room outside its operating window, or switched off, on holiday or stood down, now still records an outside door or window opening and closing. Until now those checks stopped before the contact was looked at, so a door that closed overnight was only noticed when the room next started, and the close delay (15 minutes at the window setpoint) began then.

@@ -70,7 +70,7 @@ While the Evohome controller itself is set to **Away** or **Off**, all of it sta
 | Boiler | Mode select; mode sensor with the decision and its reason; flow setpoint, hot water and cycling status; numbers for the design point, return ceiling and DHW delta; switches; a DHW reset button; [estimated efficiency](docs/boiler-efficiency.md), burner starts and burn length |
 | Hot water | Target schedule and cutoff status, visitor mode switch and end time |
 | Warm-up | Pre-heat, optimum start, and per-room start and stop predictions |
-| Evidence | Analytics per room, daily comfort comparison, daily scorecard, energy per meter, journal, gateway, house model and advisor status |
+| Evidence | Heating history status, daily comfort comparison, daily scorecard, energy per meter, journal, gateway, house model and advisor status |
 | Card | `sensor.home_heating_optimisation_rooms_overview` |
 
 Bad or missing inputs show as unknown, with the cause in the `quality` attribute. See
@@ -104,7 +104,7 @@ an administrator, or by an automation or script that runs without a user.
 
 | Action | Use |
 | --- | --- |
-| `get_report`, `record_adjustment` | [Historical metrics](docs/historical-analytics.md); note a change you made by hand |
+| `get_report`, `record_adjustment` | [Historical metrics](docs/historical-analytics.md), per room (they are not separate sensors); note a change you made by hand |
 | `get_scorecard` | One row per day: weather, gas, time on target, burner starts |
 | `get_energy_report` | [Metered days](docs/energy-evidence.md) and whether they can be compared |
 | `get_journal` | [What was decided, sent and changed](docs/intervention-journal.md). `include_private` is **admin** |
