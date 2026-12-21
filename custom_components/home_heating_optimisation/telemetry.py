@@ -1,10 +1,18 @@
 """Freshness from actual MQTT payloads, independent of HA value deduplication."""
 
 import json
+import logging
 import math
+from datetime import timedelta
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import State, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
+
+LOGGER = logging.getLogger(__name__)
+RETRY = timedelta(seconds=10)
 
 
 class Telemetry:
@@ -14,16 +22,54 @@ class Telemetry:
         self.received = {}
         self.unsubscribers = []
         self.listeners = []
+        self.closed = False
+        self._retry = None
 
     async def start(self):
-        if not self.bindings:
+        """Subscribe now, or keep trying: MQTT coming up late must never stop the heating.
+
+        Until a live message arrives the bound sources read as unavailable, which the
+        controllers already treat as "not known": the boiler keeps its weather curve with
+        the return and cycling refinements off, and the rooms keep the last known flow.
+        """
+        if not self.bindings or await self._subscribe():
             return
+        LOGGER.warning(
+            "MQTT is not available yet; heating control starts without the boiler's live "
+            "readings and picks them up when MQTT is ready"
+        )
+        self._retry = async_track_time_interval(self.hass, self._try_again, RETRY)
+
+    async def _try_again(self, _now=None):
+        if self._retry is None or not await self._subscribe():
+            return
+        if self._retry is not None:
+            self._retry()
+            self._retry = None
+        LOGGER.info("MQTT is available; the boiler's live readings are connected")
+
+    async def _subscribe(self):
+        """Subscribe to every topic; True when done. All of them or none."""
+        if not any(
+            entry.state is ConfigEntryState.LOADED
+            for entry in self.hass.config_entries.async_entries("mqtt")
+        ):
+            return False
         from homeassistant.components import mqtt
 
-        if not await mqtt.async_wait_for_mqtt_client(self.hass):
-            raise ValueError("MQTT is unavailable")
-        for topic in sorted({b["topic"] for b in self.bindings.values()}):
-            self.unsubscribers.append(await mqtt.async_subscribe(self.hass, topic, self.message))
+        added = []
+        try:
+            for topic in sorted({b["topic"] for b in self.bindings.values()}):
+                added.append(await mqtt.async_subscribe(self.hass, topic, self.message))
+        except HomeAssistantError:
+            LOGGER.debug("MQTT subscription not possible yet", exc_info=True)
+        else:
+            if not self.closed:
+                self.unsubscribers.extend(added)
+                return True
+        for unsubscribe in added:
+            unsubscribe()
+        return False
 
     @callback
     def message(self, message):
@@ -79,6 +125,10 @@ class Telemetry:
         )
 
     def stop(self):
+        self.closed = True
+        if self._retry is not None:
+            self._retry()
+            self._retry = None
         for unsubscribe in self.unsubscribers:
             unsubscribe()
         self.unsubscribers.clear()
