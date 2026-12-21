@@ -70,6 +70,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.last_capture = None
         self.calculation_lock = asyncio.Lock()
         self.unsubscribers = []
+        self.unwatch = None
         self.async_set_updated_data(
             calculate([], [], config, dt_util.utcnow(), hass.config.time_zone)
         )
@@ -109,13 +110,27 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         }
 
     @callback
-    def start(self):
+    def watch(self):
+        """(Re)start following the sources, with the goal sensors under their present names."""
         self.capture_config = self.with_goal_sensors()
         self.sources = watched_entities(self.capture_config)
+        if self.unwatch:
+            self.unwatch()
+        self.unwatch = async_track_state_change_event(self.hass, self.sources, self.capture)
+
+    @callback
+    def renamed(self, event):
+        old = event.data.get("old_entity_id")
+        if old and any(r.get("air_goal_sensor") == old for r in self.capture_config["rooms"]):
+            self.watch()
+
+    @callback
+    def start(self):
+        self.watch()
         self.capture()
         self.unsubscribers.extend(
             [
-                async_track_state_change_event(self.hass, self.sources, self.capture),
+                self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self.renamed),
                 async_track_utc_time_change(
                     self.hass,
                     self.capture,
@@ -236,9 +251,10 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         if self.closed:
             return
         self.closed = True
-        for unsubscribe in self.unsubscribers:
+        for unsubscribe in (*self.unsubscribers, *([self.unwatch] if self.unwatch else [])):
             unsubscribe()
         self.unsubscribers.clear()
+        self.unwatch = None
         for task in (self.task, self.refresh_task):
             if task and not task.done():
                 task.cancel()

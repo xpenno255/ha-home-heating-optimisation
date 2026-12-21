@@ -308,7 +308,15 @@ def test_comfort_is_split_into_not_short_and_over():
     assert row["rooms"]["study"]["not_short"] == 0.8 and row["rooms"]["study"]["over"] == 0.1
 
 
-async def test_the_day_under_way_is_saved_without_the_finished_ones(hass, hass_storage):
+async def test_the_day_under_way_is_saved_without_the_finished_ones(
+    hass, hass_storage, monkeypatch
+):
+    # The stand-in for the disk leaves no file to look at: take every write as done.
+    stamps = iter(range(1000))
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.scorecard.coordinator.file_stamp",
+        lambda path: next(stamps),
+    )
     entry = SimpleNamespace(entry_id="test")
     heating = SimpleNamespace(config={}, controls=None, telemetry={})
     card = Scorecard(hass, entry, heating)
@@ -529,3 +537,39 @@ async def test_options_flow_stores_the_globe(hass, controlled, sources):  # noqa
     assert (await submit({}))["type"] == "create_entry"
     await hass.async_block_till_done()
     assert effective_config(entry)["scorecard"] == {}
+
+
+async def test_a_finished_day_is_written_until_it_is_on_disk(hass, hass_storage, monkeypatch):
+    stamps = [1, 1]  # the first write fails without a word, as Store does
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.scorecard.coordinator.file_stamp",
+        lambda path: stamps.pop(0),
+    )
+    heating = SimpleNamespace(config={}, controls=None, telemetry={})
+    card = Scorecard(hass, SimpleNamespace(entry_id="test"), heating)
+    await card.initialise()
+    card.days = [finished(0, 5.0, 50.0)]
+    key = "home_heating_optimisation.test.scorecard"
+    await card._save()
+    hass_storage.pop(key)
+    stamps[:] = [1, 2]
+    await card._save(full=False)  # an ordinary save of the day under way
+    assert hass_storage[key]["data"]["days"] == card.days
+    hass_storage.pop(key)
+    await card._save(full=False)
+    assert key not in hass_storage
+
+
+async def test_the_scorecard_is_saved_when_home_assistant_stops(hass, monkeypatch):
+    heating = SimpleNamespace(config={}, controls=None, telemetry={})
+    card = Scorecard(hass, SimpleNamespace(entry_id="test"), heating)
+    saves = []
+
+    async def save(full=True):
+        saves.append(full)
+
+    monkeypatch.setattr(card, "_save", save)
+    card.start()
+    hass.bus.async_fire("homeassistant_stop")
+    await hass.async_block_till_done()
+    assert saves == [True] and card._unsub is None

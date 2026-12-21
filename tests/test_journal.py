@@ -141,6 +141,17 @@ async def test_event_recorded_during_in_flight_save_is_persisted(hass):
     assert store.dirty is False
 
 
+async def test_old_files_that_cannot_be_deleted_do_not_repeat_the_new_events(hass):
+    store = JournalStore(hass, "test")
+    store.append({**EVENT, "id": "one", "time": dt_util.utcnow().timestamp()})
+    with patch.object(store.segments, "clean", side_effect=PermissionError):
+        await store.save()
+    assert store.status == "ready" and store.dirty is False
+    await store.save()
+    stored = [e for s in ("routine", "rare") for e in store.segments.read(s, lambda e: None)[0]]
+    assert len(stored) == 1
+
+
 async def test_journal_reschedules_save_for_events_recorded_mid_write(hass, config, sources):
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal

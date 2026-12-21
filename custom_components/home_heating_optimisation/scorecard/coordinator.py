@@ -12,6 +12,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from ..energy.meter import meter_specs, to_kwh
+from ..segments import file_stamp
+from ..stopping import async_listen_stop
 from .core import (
     ARRIVAL_STEP_K,
     BASE_C,
@@ -68,6 +70,8 @@ class Scorecard:
         self._unsub = None
         self._samples = 0
         self._failed = False
+        self._days_unsaved = False  # a finished day is not yet known to be on disk
+        self._unsub_stop = None
         specs = [s for s in meter_specs(heating.config) if s["kind"] == "fuel_input"]
         self.meter_spec = specs[0] if specs else None
         # The supplier's meter, when one is configured: slow, but it is what is billed.
@@ -116,8 +120,12 @@ class Scorecard:
         self._unsub = async_track_time_interval(
             self.hass, self.sample, timedelta(seconds=SAMPLE_SECONDS)
         )
+        self._unsub_stop = async_listen_stop(self.hass, self.stop)
 
-    async def stop(self):
+    async def stop(self, _event=None):
+        if self._unsub_stop:
+            self._unsub_stop()
+            self._unsub_stop = None
         if self._unsub:
             self._unsub()
             self._unsub = None
@@ -126,8 +134,13 @@ class Scorecard:
     async def _save(self, full=True):
         data = {"current": self.current, "meter": self.meter, "billing": self.billing}
         try:
-            if full:
+            if full or self._days_unsaved:
+                self._days_unsaved = True
+                run = self.hass.async_add_executor_job
+                before = await run(file_stamp, self.store.path)
                 await self.store.async_save({"days": self.days, **data})
+                # Store only logs a failed write: look for the new file, else try again next time.
+                self._days_unsaved = await run(file_stamp, self.store.path) == before
             else:
                 await self.current_store.async_save(data)
             self.status = "ready"

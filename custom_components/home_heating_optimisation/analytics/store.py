@@ -472,9 +472,13 @@ class HistoryStore:
             self.segments.append(series, records)
         if tidy is None:
             return
-        self.segments.keep_only(*tidy["keep"])
-        for series, oldest in tidy["oldest"].items():
-            self.segments.clean(series, oldest)
+        try:
+            self.segments.keep_only(*tidy["keep"])
+            for series, oldest in tidy["oldest"].items():
+                self.segments.clean(series, oldest)
+        except OSError:
+            # The records are written, so this must not have them written again.
+            LOGGER.warning("Old heating history files could not be deleted", exc_info=True)
 
     def _tidy(self):
         obs, ctx = self._series("obs"), self._series("ctx")

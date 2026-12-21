@@ -267,6 +267,50 @@ async def test_capture_reads_the_goal_from_the_deficit_sensor_without_a_new_era(
     assert "air_goal_sensor" not in str(history.store.signature)
 
 
+async def test_a_renamed_goal_sensor_is_still_followed(hass, config, sources):
+    from homeassistant.helpers import entity_registry as er
+
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    history = entry.runtime_data.analytics
+    await history.task
+    old = entity_id(hass, entry, "room:study:deficit")
+    er.async_get(hass).async_update_entity(old, new_entity_id="sensor.study_short")
+    await hass.async_block_till_done()
+    assert "sensor.study_short" in history.sources and old not in history.sources
+    goal = {"air_goal": 20.4, "schedule_setpoint": 20.0, "preheating": False}
+    hass.states.async_set("sensor.study_short", 2.4, goal)
+    await hass.async_block_till_done()
+    assert history.store.observations[-1]["zones"]["study"]["goal"] == 20.4
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert history.unwatch is None
+
+
+async def test_note_text_in_the_report_is_for_administrators(
+    hass, config, sources, hass_read_only_user, hass_admin_user
+):
+    from homeassistant.core import Context
+
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    await entry.runtime_data.analytics.task
+    note = {"note": "Checked radiator", "kind": "lockshield"}
+    await hass.services.async_call(DOMAIN, "record_adjustment", note, blocking=True)
+    seen = []
+    for user in (hass_read_only_user, hass_admin_user, None):
+        report = await hass.services.async_call(
+            DOMAIN,
+            "get_report",
+            {},
+            blocking=True,
+            return_response=True,
+            context=Context(user_id=user.id) if user else Context(),
+        )
+        assert report["adjustments"][0]["kind"] == "lockshield"
+        seen.append(report["adjustments"][0].get("note"))
+    assert seen == [None, "Checked radiator", "Checked radiator"]
+
+
 async def test_the_retired_room_sensors_leave_the_registry_and_nothing_else_does(
     hass, config, sources
 ):

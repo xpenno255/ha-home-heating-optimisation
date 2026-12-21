@@ -114,7 +114,14 @@ def async_register_services(hass):
     async def report(call):
         coordinator = analytics()
         await coordinator.refresh()
-        return {**coordinator.report(), "house_model": heating().house_report()}
+        result = coordinator.report()
+        if call.context.user_id:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if user is None or not user.is_admin:
+                # Household note text is for administrators; that there was a note is not.
+                for note in result["adjustments"]:
+                    note.pop("note", None)
+        return {**result, "house_model": heating().house_report()}
 
     async def energy_report(call):
         energy = heating().energy

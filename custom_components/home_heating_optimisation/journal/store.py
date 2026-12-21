@@ -173,8 +173,12 @@ class JournalStore:
         """Executor: add what is new and, once a day, delete the days no longer held."""
         for series in CAPS:
             self.segments.append(series, [e for e in events if series_of(e) == series])
-        for series, at in (oldest or {}).items():
-            self.segments.clean(series, at)
+        try:
+            for series, at in (oldest or {}).items():
+                self.segments.clean(series, at)
+        except OSError:
+            # The records are written, so this must not have them written again.
+            LOGGER.warning("Old heating journal files could not be deleted", exc_info=True)
 
     async def save(self):
         if self.status == "storage_read_only":

@@ -8,7 +8,7 @@ This release follows an independent review of the whole integration. There are n
 
 ### Rooms
 
-- **Braking near the goal.** A warm room whose air is climbing gives up its push before it reaches the goal, so the radiator's stored heat does less overshooting. It uses the room's **Predictive maintenance enabled** switch.
+- **Braking near the goal.** A warm room whose air is climbing gives up its push before it reaches the goal, so the radiator's stored heat does less overshooting. Each room has its own **Predictive braking enabled** switch, off by default.
 - Small movements of the goal (0.1 °C, from the comfort offset) no longer restart predictive maintenance or braking. Both also work in a room with no occupancy sensor of its own, using whether anyone is home, and the room report says when its checks are too far apart for them.
 - A room sensor that dies while the room is warming or cooling no longer leaves the room too warm or too cold. Learning of the gap between the two sensors stops after 30 minutes without a sign of life, and the stand-in uses the last gap known to be sound.
 - A sensor that has gone quiet (30 minutes to 3 hours) no longer holds up a window setback or handing the room back to its schedule. When a write is held up, the journal says why.
