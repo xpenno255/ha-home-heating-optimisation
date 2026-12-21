@@ -14,9 +14,13 @@ RECORDED = (
     "degree_days",
     "gas_kwh",
     "gas_heating_kwh",
+    "gas_expected_kwh",
+    "gas_vs_expected_kwh",
     "gas_dhw_kwh",
     "gas_source",
     "comfort_within",
+    "comfort_not_short",
+    "comfort_over",
     "short_degree_hours",
     "writes",
 )
@@ -57,5 +61,6 @@ class ScorecardSensor(SensorEntity):
         return {
             **{key: latest.get(key) for key in RECORDED},
             "burner_starts": burner.get("starts"),
+            "gas_fit": (latest.get("gas_fit") or {}).get("status"),
             **self.scorecard.sensor_view(),
         }
