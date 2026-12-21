@@ -346,6 +346,10 @@ class Advisor:
         entity, attempts, now = self.gate(task)
 
         async def work():
+            if scheduled_key:
+                # One attempt a day, also when the evidence cannot be built (too large):
+                # the schedule would otherwise prepare it again every minute for an hour.
+                self.data["scheduled"][task] = scheduled_key
             await analytics.refresh()
             evidence = build_evidence(
                 analytics.report(),
@@ -356,8 +360,6 @@ class Advisor:
                 energy=self.heating.energy.report() if self.heating.energy else None,
             )
             self.data["attempts"] = attempts + [now.timestamp()]
-            if scheduled_key:
-                self.data["scheduled"][task] = scheduled_key
             profile, result = await self.call_profile(
                 entity,
                 f"heating_{task}",
