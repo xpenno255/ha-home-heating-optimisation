@@ -21,7 +21,6 @@ class HeatingCoordinator(DataUpdateCoordinator):
         super().__init__(hass, LOGGER, name=DOMAIN, config_entry=entry)
         self.controls = None
         self.analytics = None
-        self.advisor = None
         self.journal = None
         self.gateways = None
         self.sensor_watch = None

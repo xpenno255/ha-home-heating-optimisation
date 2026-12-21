@@ -1,5 +1,6 @@
 """Metered energy: counter arithmetic, context, comparability, storage and isolation."""
 
+import json
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -10,7 +11,6 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.home_heating_optimisation.advisor.evidence import build_evidence, encode
 from custom_components.home_heating_optimisation.const import DOMAIN
 from custom_components.home_heating_optimisation.control.migration import handover
 from custom_components.home_heating_optimisation.diagnostics import (
@@ -168,7 +168,7 @@ def test_group_days_and_clean_pair_is_comparable():
     assert result["confidence"] == "medium"
     assert result["kwh_per_degree_hour"]["a"]["fuel_input"] == pytest.approx(28.8 / 252, rel=1e-3)
     assert result["note"] == "association, not causal evidence"
-    assert "savings" not in encode(result).lower() or "No savings" in encode(result)
+    assert "savings" not in json.dumps(result).lower() or "No savings" in json.dumps(result)
 
 
 def test_comparability_rejects_era_mismatch_low_coverage_and_dhw_shift():
@@ -316,7 +316,7 @@ async def test_buckets_report_and_entities(hass, config, sources, freezer):
     assert float(hass.states.get(daily).state) == pytest.approx(1.0)
     attrs = hass.states.get(status).attributes
     assert attrs["meter_count"] == 1 and attrs["reset_count"] == 0
-    assert "sensor." not in encode(attrs)
+    assert "sensor." not in json.dumps(attrs)
     report = await hass.services.async_call(
         DOMAIN, "get_energy_report", {"days": 2}, blocking=True, return_response=True
     )
@@ -329,8 +329,6 @@ async def test_buckets_report_and_entities(hass, config, sources, freezer):
         await hass.services.async_call(
             DOMAIN, "get_energy_report", {"days": 91}, blocking=True, return_response=True
         )
-    result = energy.comparability(dt_util.utcnow() - timedelta(days=1))
-    assert result["conclusion"] == "insufficient" and "limits" in result
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     assert diagnostics["energy"]["meter_count"] == 1
     assert "sensor." not in str(diagnostics)
@@ -493,57 +491,6 @@ async def test_control_runtime_unaffected_by_energy(hass, controlled, sources, f
     assert len(energy.store.buckets) == 1
     assert controls.settings.get("ownership") == "ready"
     assert {kind for kind, _ in calls} == {"number", "ramses"}
-
-
-def test_evidence_energy_section_is_allowlisted():
-    facts = build_evidence(
-        {
-            "quality": {},
-            "definitions": {},
-            "settings": {},
-            "analysis": {"zone_stats": {}},
-            "comparison": {},
-            "rooms": [],
-        },
-        {"rooms": {}, "warnings": []},
-        {},
-        "weekly_review",
-        energy={
-            "quality": {
-                "status": "ready",
-                "meter_kinds": ["fuel_input"],
-                "coverage_percent_7d": 50,
-            },
-            "days": [{"kwh": {"fuel_input": 12.3}, "date": "2026-09-14"}],
-            "recent_vs_previous": {
-                "limits": ["period_b_coverage_below_80"],
-                "conclusion": "insufficient",
-                "kwh_per_degree_hour": None,
-                "confidence": None,
-            },
-            "meters": [{"entity": "sensor.private_gas"}],
-        },
-    )["facts"]
-    energy = facts["energy"]
-    assert energy["comparability_limits"] == ["period_b_coverage_below_80"]
-    assert energy["limitations"] == ["No savings conclusion: metering/context insufficient"]
-    assert "12.3" not in encode(energy) and "sensor.private_gas" not in encode(facts)
-    assert (
-        build_evidence(
-            {
-                "quality": {},
-                "definitions": {},
-                "settings": {},
-                "analysis": {"zone_stats": {}},
-                "comparison": {},
-                "rooms": [],
-            },
-            {"rooms": {}, "warnings": []},
-            {},
-            "weekly_review",
-        )["facts"]["energy"]["status"]
-        == "no_meter"
-    )
 
 
 async def test_options_energy_step_validates_and_empty_disables(hass, config, sources):

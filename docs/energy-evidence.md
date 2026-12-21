@@ -94,14 +94,6 @@ is produced, and the limitation "No savings conclusion: metering/context
 insufficient" is stated. A change in this ratio coinciding with a configuration
 change is not evidence that the change caused it.
 
-## Advisor evidence
-
-`build_evidence` adds one allowlisted `energy` fact: status, meter kinds,
-seven-day coverage, reset count, unknown-allocation share, comparability limits,
-conclusion, confidence and the kWh per degree hour when comparable. Raw readings,
-daily totals and meter entity IDs are not sent. The prompt instructs the model that
-this is input energy with limits, never a savings figure.
-
 ## Kept distinct
 
 Measured input energy (`fuel_input`), measured delivered heat (`delivered_heat`

@@ -189,7 +189,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
                 self.async_set_updated_data(data)
 
     def report(self):
-        """Structured evidence for a human or future AI task; notes stay out of Recorder."""
+        """Structured evidence for a human; notes stay out of Recorder."""
         report = deepcopy(
             {
                 **self.data,

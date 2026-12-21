@@ -2,7 +2,6 @@
   "domain": "home_heating_optimisation",
   "name": "Home Heating Optimisation",
   "after_dependencies": [
-    "ai_task",
     "frontend",
     "http",
     "mqtt",

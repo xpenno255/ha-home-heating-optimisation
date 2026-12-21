@@ -9,7 +9,7 @@ band, and a 120-minute recovery deadline. The supported window is 3–14 days.
 For each room `get_report` gives temperature/target coverage, demand coverage, time in
 band, demand active share, deficit/overshoot degree hours, observed warm-up rate,
 successful recovery time, recovery success, scored recovery count and matched concurrent
-response ratio; the advisor reads the same figures. Up to 0.40 each was also a sensor per
+response ratio. Up to 0.40 each was also a sensor per
 room; those are gone since 0.41. System sensors show analysis status, daily comparison and
 journal count. These are rolling-window values, not accumulating energy counters. Metered
 energy, when meters are configured, is recorded separately; see
@@ -147,8 +147,8 @@ undecodable JSON is reported as a status and nothing is imported.
    sensors and reports, are unchanged. Legacy `legacy_sessions` aggregates are
    archived inside the era for inspection, never analysed. Notes become adjustments
    with `kind: "imported"`, `source: "radiator_analytics"` and their original time;
-   they appear in `get_report` like other notes and stay out of diagnostics, entity
-   attributes and AI evidence. Because they are real past adjustments they also
+   they appear in `get_report` like other notes and stay out of diagnostics and entity
+   attributes. Because they are real past adjustments they also
    separate comparison regimes for ramps recorded after them. Each import is
    idempotent by checksum (`already_imported`), builds the full payload before a
    single save, and rolls memory back if the save fails, so an interruption leaves
@@ -174,8 +174,7 @@ response_variable: heating_report
 
 This response contains room IDs/names, gated metrics, coverage, recommendations,
 comparison windows, settings, notes, storage/backfill status and the last 100
-samples of optional controller context. It is ready as evidence for a later advisor;
-it does not call an AI provider or schedule AI reports.
+samples of optional controller context.
 
 Optional room inputs: OT comfort target, corrected air target, estimated operative
 temperature and decision state. Optional system input: Boiler Flow Control's Flow

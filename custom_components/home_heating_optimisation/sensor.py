@@ -2,7 +2,6 @@
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature
-from homeassistant.util import dt as dt_util
 
 from .const import SYSTEM_SOURCES
 from .entity import HeatingEntity
@@ -29,13 +28,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
         from .analytics.sensor import create_sensors
 
         entities.extend(create_sensors(coordinator.analytics, entry))
-    entities.append(AdvisorSensor(coordinator, entry))
     if coordinator.energy:
         from .energy.sensor import create_sensors as energy_sensors
 
         entities.extend(energy_sensors(coordinator.energy, entry))
-    entities.append(AdvisorLatestReportSensor(coordinator, entry))
-    entities.append(RecommendationsSensor(coordinator, entry))
     entities.append(HouseModelSensor(coordinator, entry))
     entities.append(JournalStatusSensor(coordinator, entry))
     from .control.entities import sensors
@@ -126,21 +122,6 @@ class HouseModelSensor(HeatingEntity, SensorEntity):
         }
 
 
-class AdvisorSensor(HeatingEntity, SensorEntity):
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator, entry):
-        super().__init__(coordinator, entry, "advisor")
-
-    @property
-    def native_value(self):
-        return self.coordinator.advisor.status
-
-    @property
-    def extra_state_attributes(self):
-        return self.coordinator.advisor.quality()
-
-
 class JournalStatusSensor(HeatingEntity, SensorEntity):
     """Journal health and counts only; event content stays in private storage."""
 
@@ -162,47 +143,3 @@ class JournalStatusSensor(HeatingEntity, SensorEntity):
         if journal is None or not journal.enabled:
             return {"event_count": 0, "oldest_at": None, "newest_at": None, "counts_by_kind": {}}
         return journal.attributes()
-
-
-class AdvisorLatestReportSensor(HeatingEntity, SensorEntity):
-    """Creation time of the latest retained report; identifiers and counts only."""
-
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_device_class = SensorDeviceClass.TIMESTAMP
-
-    def __init__(self, coordinator, entry):
-        super().__init__(coordinator, entry, "advisor_latest_report")
-
-    @property
-    def native_value(self):
-        report = self.coordinator.advisor.latest()
-        return dt_util.parse_datetime(report["created_at"]) if report else None
-
-    @property
-    def extra_state_attributes(self):
-        return self.coordinator.advisor.latest_attributes()
-
-
-class RecommendationsSensor(HeatingEntity, SensorEntity):
-    """Counts only; recommendation text stays in the private store and read service."""
-
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(self, coordinator, entry):
-        super().__init__(coordinator, entry, "recommendations")
-
-    @property
-    def native_value(self):
-        return self.coordinator.advisor.recommendations.quality()["counts"]["proposed"]
-
-    @property
-    def extra_state_attributes(self):
-        quality = self.coordinator.advisor.recommendations.quality()
-        return {
-            "status": quality["status"],
-            **{f"{state}_count": n for state, n in quality["counts"].items()},
-            "latest_id": quality["latest_id"],
-            "eligible_for_evaluation": quality["eligible_for_evaluation"],
-            "evidence_type": "association",
-        }

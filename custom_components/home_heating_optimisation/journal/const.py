@@ -35,10 +35,7 @@ KINDS = (
     "adjustment_note",
     "gateway",
     "energy",
-    "recommendation",
     "trial",
-    "advisor_report",
-    "advisor_followup",
     "migration",
     "dhw_schedule",
     "dhw_cutoff",
@@ -50,7 +47,9 @@ KINDS = (
     "cycle_maintenance",
     "circulation",
 )
-ORIGINS = ("controller", "user", "service", "source", "advisor", "unknown")
+# The advisor's, last in v0.41.0: no longer recorded, but stored ones can still be asked for.
+RETIRED_KINDS = ("recommendation", "advisor_report", "advisor_followup")
+ORIGINS = ("controller", "user", "service", "source", "unknown")
 UNKNOWN = "unknown"
 # Free text and raw evidence never leave private storage unless explicitly requested.
 PRIVATE_KEYS = ("private_note", "note", "question", "evidence", "report_text", "raw")

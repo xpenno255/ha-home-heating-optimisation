@@ -50,7 +50,7 @@ def source_signature(config, unit):
             if k
             not in (
                 "rooms",
-                "advisor",
+                "advisor",  # last used in v0.41.0; an older entry may still hold it
                 "control",
                 "survey_directory",
                 "survey_rooms",

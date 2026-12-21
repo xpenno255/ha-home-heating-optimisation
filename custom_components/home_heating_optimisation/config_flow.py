@@ -10,9 +10,6 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
-from .advisor.evidence import TASKS
-from .advisor.notify import EVENTS as NOTIFY_EVENTS
-from .advisor.profiles import profile_info
 from .analytics.observations import ROOM_INTENT
 from .const import DOMAIN, NAME, SYSTEM_SOURCES, effective_config
 from .control.away import DEFAULTS as AWAY_DEFAULTS
@@ -165,7 +162,6 @@ def number_field(key, current, default, low, high):
 # these must be carried over or saving the mapping silently drops them (live 16 Oct: the
 # DHW schedule, DHW cutoff, optimum predictor and warm-up boost were all lost).
 KEPT_SECTIONS = (
-    "advisor",
     "control",
     "mqtt_sources",
     "gateways",
@@ -410,7 +406,6 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
             menu_options=[
                 "mapping",
                 "control",
-                "advisor",
                 "gateways",
                 "sensor_watch",
                 "energy",
@@ -1263,94 +1258,6 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
             and "state_status" in st.attributes["status"]
         ]
         return found[0] if len(found) == 1 else None
-
-    async def async_step_advisor(self, user_input=None):
-        self.current = effective_config(self.config_entry)
-        old = self.current.get("advisor", {})
-        errors = {}
-        if user_input is not None:
-            if user_input.get("enabled") and not self.current.get("analytics_enabled"):
-                errors["base"] = "advisor_needs_analytics"
-            elif any(
-                profile_info(self.hass, user_input[t])["status"] != "ready"
-                for t in (*TASKS, "followup")
-                if user_input.get(t)
-            ):
-                errors["base"] = "invalid_ai_profile"
-            elif any(
-                user_input.get(f"schedule_{t}") and not user_input.get(t)
-                for t in ("daily_summary", "weekly_review")
-            ):
-                errors["base"] = "missing_ai_profile"
-            elif user_input.get("notify_enabled") and not user_input.get("notify_on"):
-                errors["base"] = "missing_notify_event"
-            elif any(
-                not str(t).startswith("notify.") or len(str(t)) <= len("notify.")
-                for t in user_input.get("notify_targets", [])
-            ):
-                errors["base"] = "invalid_notify_target"
-            else:
-                return self.async_create_entry(
-                    title=NAME, data={**self.current, "advisor": user_input}
-                )
-        defaults = {
-            "enabled": False,
-            "schedule_daily_summary": False,
-            "schedule_weekly_review": False,
-            "schedule_hour": 9,
-            "max_calls_per_day": 4,
-            "timeout_seconds": 120,
-            "notify_enabled": False,
-            "notify_include_summary": False,
-        }
-        schema = {
-            vol.Optional(k, default=old.get(k, default)): bool
-            for k, default in defaults.items()
-            if isinstance(default, bool)
-        }
-        schema.update(
-            {optional(t, old): entity_selector(("ai_task",)) for t in (*TASKS, "followup")}
-        )
-        schema.update(
-            {
-                vol.Optional(k, default=old.get(k, defaults[k])): vol.All(
-                    vol.Coerce(int), vol.Range(min=low, max=high)
-                )
-                for k, low, high in (
-                    ("schedule_hour", 0, 23),
-                    ("max_calls_per_day", 1, 12),
-                    ("timeout_seconds", 30, 300),
-                )
-            }
-        )
-        notify_services = sorted(
-            f"notify.{name}" for name in self.hass.services.async_services_for_domain("notify")
-        )
-        # Keep previously chosen targets selectable even if their service is absent now.
-        notify_services = sorted(set(notify_services) | set(old.get("notify_targets", [])))
-        schema.update(
-            {
-                vol.Optional(
-                    "notify_targets", default=list(old.get("notify_targets", []))
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=notify_services, multiple=True, custom_value=True
-                    )
-                ),
-                vol.Optional(
-                    "notify_on", default=list(old.get("notify_on", ["report_ready"]))
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=list(NOTIFY_EVENTS),
-                        multiple=True,
-                        translation_key="advisor_notify_on",
-                    )
-                ),
-            }
-        )
-        return self.async_show_form(
-            step_id="advisor", errors=errors, data_schema=vol.Schema(schema)
-        )
 
     async def async_step_scorecard(self, user_input=None):
         """Optional black globe thermometer for the daily scorecard; evidence only."""

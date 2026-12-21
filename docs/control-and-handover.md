@@ -2,7 +2,7 @@
 
 HHO controls rooms and the boiler with two engines that used to be separate integrations. See [controller configuration](control-configuration.md) for standalone setup and editing, [command confirmation](command-confirmation.md) for readback semantics, and [commissioning](commissioning.md) before activation. Comfort control adjusts RAMSES radiator-zone setpoints; boiler supervision adjusts the EMS-ESP flow-temperature number. RAMSES/Evohome and EMS-ESP remain the device integrations. The old OT Thermostat Control and Boiler Flow Control integrations are no longer runtime dependencies after import and handover.
 
-The imported engines retain the existing weather curve, DHW handling, hardware limits, manual holds, room survey model, occupancy settings and selected room-air sensors. AI reports cannot select control modes or issue actuator commands.
+The imported engines retain the existing weather curve, DHW handling, hardware limits, manual holds, room survey model, occupancy settings and selected room-air sensors.
 
 ## Import existing controllers
 

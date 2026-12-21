@@ -20,7 +20,7 @@ Every event is a JSON object with these fields:
 | `kind` | One of the kinds below. Unknown historical kinds are preserved on load. |
 | `room_id` | Stable HHO room id, or `null` for boiler/system events. |
 | `scope` | `boiler`, a room id, `system`, or `null`. |
-| `origin` | `controller`, `user`, `service`, `source`, `advisor` or `unknown`. Anything else is stored as `unknown`. |
+| `origin` | `controller`, `user`, `service`, `source` or `unknown`. Anything else is stored as `unknown`. |
 | `data` | Small JSON-safe dict. Always contains `outcome`; when the producer cannot say, it is `"unknown"`. |
 | `provenance` | `controller_version`, `control_schema`, `config_era`, `model_version`, and `schedule_source` when known. |
 
@@ -30,11 +30,10 @@ observation sensor does not start a new era; rebinding an actuator does.
 
 Kinds: `decision`, `command_requested`, `command_sent`, `command_result`, `readback`,
 `manual_override`, `schedule_change`, `mode_change`, `handover`, `rollback`,
-`adjustment_note`, `gateway`, `energy`, `recommendation`, `advisor_report`,
-`advisor_followup`, `migration`, `dhw_schedule`, `dhw_cutoff`, `dhw_anticycle`,
+`adjustment_note`, `gateway`, `energy`, `migration`, `dhw_schedule`, `dhw_cutoff`, `dhw_anticycle`,
 `optimum`, `preheat`, `warmup_boost`, `sensor_watch`, `cycle_maintenance`,
-`circulation`. `trial` events come from a feature that was removed in v0.41.0; stored
-ones can still be read.
+`circulation`. `trial`, `recommendation`, `advisor_report` and `advisor_followup` events (some
+with origin `advisor`) come from features that have been removed; stored ones can still be read.
 
 ## What is recorded
 
@@ -130,8 +129,8 @@ features must consume the journal as evidence.
 ```python
 journal = getattr(heating, "journal", None)
 if journal is not None:
-    journal.record("recommendation", room_id="study", scope="study", origin="advisor",
-                   data={"outcome": "proposed", "recommendation_id": "..."})
+    journal.record("schedule_change", room_id="study", scope="study", origin="source",
+                   data={"outcome": "observed"})
 ```
 
 `journal.events(kinds=None, room_id=None, since=None, until=None, limit=None)` returns
