@@ -18,13 +18,15 @@ class CoolingTrend:
         self._samples: deque[tuple[datetime, float]] = deque()
         self._key = None
         self._last_start: datetime | None = None
+        self._brake = None
         self._active = False
 
     def clear(self):
+        self._brake = None
         self._samples.clear()
         self._active = False
 
-    def push(self, now, source, goal, air, limit, period_s) -> float:
+    def observe(self, now, source, goal, air):
         samples = self._samples
         key = (source, goal)
         if self._key != key or (samples and not timedelta() <= now - samples[-1][0] <= MAX_GAP):
@@ -38,6 +40,52 @@ class CoolingTrend:
         else:
             samples[-1] = (samples[-1][0], air)
 
+    def brake_cap(self, now, limit):
+        """Bridge brief forecast gaps while the room remains level or warmer."""
+        if not self._samples or not timedelta() <= now - self._samples[-1][0] <= MAX_GAP:
+            self._brake = None
+            return None
+        air = self._samples[-1][1]
+        cap = self._forecast_cap(now, limit)
+        if self._brake:
+            at, previous_air, previous_cap = self._brake
+            if now - at < timedelta(minutes=6) and air >= previous_air:
+                if cap is None or cap > previous_cap:
+                    return max(-limit, previous_cap)
+        self._brake = (now, air, cap) if cap is not None else None
+        return cap
+
+    def _forecast_cap(self, now, limit):
+        """Cap the zone push only on a sustained approach to the air goal."""
+        goal = self._key[1]
+        air = self._samples[-1][1]
+        if air < goal - 0.3 - 1e-6:
+            return None
+        groups = [[], [], []]
+        for t, value in self._samples:
+            age = (now - t).total_seconds() / 60
+            if age <= 20:
+                groups[0 if age >= 13 else 1 if age >= 5 else 2].append((t, value))
+        if any(not g for g in groups):
+            return None
+        first, middle, recent = (median_low([v for _, v in g]) for g in groups)
+        if (
+            middle - first < 0.1 - 1e-6
+            or recent - middle < 0.1 - 1e-6
+            or air < max(v for _, v in groups[2])
+        ):
+            return None
+        # Extrapolate conservatively using the full window between observations.
+        span = now - groups[0][0][0]
+        projected = recent + (recent - first) * (LOOKAHEAD / span)
+        if projected < goal - 1e-6:
+            return None
+        if air >= goal and projected >= goal + 0.3 - 1e-6:
+            return -min(0.3, limit)
+        return 0.0
+
+    def push(self, now, source, goal, air, limit, period_s) -> float:
+        self.observe(now, source, goal, air)
         if not self._falling(now, goal, air):
             self._active = False
             return 0.0

@@ -297,6 +297,7 @@ class OTCoordinatorData:
     # The part of the overdrive that stays on when the room is on target.
     overdrive_hold_k: float = 0.0
     maintenance_push_k: float = 0.0
+    brake_cap_k: float | None = None
     cycle_shadow: dict | None = None
     # Heat spreading: the lift worked out for this room, and whether it was applied
     # ("active") or only reported ("shadow").
@@ -405,6 +406,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._air_heard_at: datetime | None = None
         self._overdrive = self._restored_overdrive(store)
         self.predictive_maintenance_enabled = False
+        self.predictive_braking_enabled = False
         self._cooling = CoolingTrend()
         self._air_fallback_since: datetime | None = None
         # The room sensor's value when first seen after this start, and when that was;
@@ -1521,9 +1523,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         ):
             self._cooling.clear()
             return 0.0
-        return self._cooling.push(
-            now, d.air_temp_source, d.air_setpoint, d.air_temp, limit, period_s
-        )
+        args = (now, d.air_temp_source, d.air_setpoint, d.air_temp)
+        if self.predictive_maintenance_enabled:
+            push = self._cooling.push(*args, limit, period_s)
+        else:
+            self._cooling.observe(*args)
+            push = 0.0
+        if self.predictive_braking_enabled:
+            d.brake_cap_k = self._cooling.brake_cap(now, limit)
+        return push
 
     def _cycle_shadow(self, d, inputs, zone_push):
         """Evaluate the alternative after deciding, with no access to the write path."""
@@ -1621,7 +1629,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         state = replace(state, hold=hold, hold_at=now)
         self._overdrive = overdrive_step(state, with_hold(push, hold, limit, short), now, period_s)
         # A forecast never feeds the learned hold or the restored overdrive.
-        if self.predictive_maintenance_enabled:
+        if self.predictive_maintenance_enabled or self.predictive_braking_enabled:
             self._cycle_limit = min(MAX_PUSH_K, limit)
             self._cycle_period = period_s
             d.maintenance_push_k = self._maintenance_now(d, now, limit, period_s)
@@ -2290,11 +2298,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if window_open:
             self._cooling.clear()
             d.maintenance_push_k = 0.0
+            d.brake_cap_k = None
         maintaining = d.maintenance_push_k > 0 and d.maintenance_push_k > d.overdrive_k
         zone_push = d.maintenance_push_k if maintaining else d.overdrive_k
         spreading = d.spread_mode == "active" and d.spread_k is not None and d.spread_k > zone_push
         if spreading:
             zone_push = d.spread_k
+        braking = d.brake_cap_k is not None and zone_push > d.brake_cap_k
+        if braking:
+            zone_push = d.brake_cap_k
         if computed is not None and zone_push:
             computed = round(computed + zone_push, 2)
         preheat_zone = to_zone(preheat_goal, d.sensor_offset_k)
@@ -2348,6 +2360,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if decision.state not in (State.ACTIVE, State.SHADOW):
             self._cooling.clear()
             d.maintenance_push_k = 0.0
+            d.brake_cap_k = None
         d.state, d.reason, d.action = decision.state.value, decision.reason, decision.action.value
         d.would_write = (
             decision.would_write if decision.state is State.SHADOW else decision.setpoint
@@ -2367,7 +2380,10 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             d.reason += f"; pre-heat (shadow) would command {preheat_goal:.1f}"
         if d.away_setback_k and decision.state in (State.ACTIVE, State.SHADOW, State.PREHEAT):
             d.reason += f"; away -{d.away_setback_k:.1f}"
-        if spreading and decision.state in (State.ACTIVE, State.SHADOW):
+        if braking and decision.state in (State.ACTIVE, State.SHADOW):
+            d.overdrive_k = zone_push
+            d.reason += f"; predictive braking {zone_push:+.1f}"
+        elif spreading and decision.state in (State.ACTIVE, State.SHADOW):
             d.reason += f"; spreading heat {d.spread_k:+.1f}"
         elif maintaining and decision.state in (State.ACTIVE, State.SHADOW):
             # The rooms card shows the effective push, while the store retains
@@ -2396,6 +2412,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     "overdrive_k": d.overdrive_k,
                     "overdrive_hold_k": d.overdrive_hold_k,
                     "maintenance_push_k": d.maintenance_push_k,
+                    "brake_cap_k": d.brake_cap_k,
                     "spread_k": d.spread_k,
                     "spread_mode": d.spread_mode,
                     "preheat_push_k": d.preheat_push_k,

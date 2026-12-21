@@ -575,6 +575,7 @@ class Controls:
                 "occupancy_enabled",
                 "sensor_match_enabled",
                 "predictive_maintenance_enabled",
+                "predictive_braking_enabled",
             ):
                 value = self.settings.get("flags", {}).get(f"{scope}:{key}")
                 if value is not None and hasattr(c, key):

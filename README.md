@@ -154,6 +154,14 @@ The controller checks for a sustained fall over 20 to 30 minutes. It can act up 
 
 The zone can receive a 0.3 K lift, capped by the overdrive limit. The largest of this lift, regular overdrive and active heat spreading wins. A rebound, a gap in sensor evidence, a change of air goal or an approaching switchpoint ends the forecast. The room state shows `maintenance_push_k` and its reason identifies when the forecast sets the command. The air goal and boiler settings stay unchanged.
 
+## Predictive braking
+
+Each room has a separate **Predictive braking enabled** switch, off by default. It uses the same occupancy, sensor freshness and operating window checks as predictive maintenance. Either switch can work independently. Braking requires an overdrive limit and pauses during preheat and within 20 minutes of the next schedule change.
+
+Within 0.3 K of the air goal on the way up, two sustained rises of at least 0.1 K across three sampling periods can trigger braking. If the 20-minute projection reaches the goal, HHO removes positive boosts, including active heat spreading. At or above goal, a projected overshoot of at least 0.3 K can lower the zone command by up to 0.3 K below its base, subject to the overdrive limit. A stronger existing reduction still wins.
+
+The cap can bridge a forecast gap for up to six minutes while the temperature holds or rises. The normal write threshold and manual overrides still apply. Look for `predictive braking` in the decision reason and `brake_cap_k` in the journal. Braking leaves the learned hold, air goal and boiler settings unchanged.
+
 ## Rooms card
 
 The integration serves a dashboard card showing every room at once: room temperature against target (with how far off, coloured blue when cold and orange when the heating has overshot; grey when the room is only cooling to a target that was just lowered, or is held over it by heat spreading), the target sent to Evohome and the overdrive or heat-spreading lift in it, valve demand, and any planned or running pre-heat, plus outside, flow, return, burner and the away setback along the top. It loads automatically on every dashboard; add it with:
