@@ -1176,6 +1176,10 @@
       "title": "{room}: room sensor not reporting",
       "description": "The {room} room sensor ({entity}) is {reason}. Since {since} ({minutes} minutes) the room has been controlled from its thermostat's own reading instead, corrected by the two sensors' usual difference where one is known. Heating carries on. Check the sensor's batteries and that it is in range."
     },
+    "room_control_failed": {
+      "title": "{room}: heating control has stopped working",
+      "description": "HHO's control of the {room} keeps failing ({error}). It sends nothing to this room meanwhile, so the room goes back to its Evohome schedule when the last override runs out, within the hour. The other rooms carry on. The Home Assistant log has the details; reloading the integration may clear it. This disappears by itself once the room's control works again."
+    },
     "room_sensor_battery": {
       "title": "{room}: room sensor battery low",
       "description": "The battery of the {room} room sensor is at {level} % ({entity}). The room is controlled from this sensor; when it stops, the thermostat's own reading stands in. Replace the batteries."

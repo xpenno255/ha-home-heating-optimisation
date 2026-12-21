@@ -70,7 +70,7 @@ def test_above_goal_a_single_low_does_not_start_a_push():
         assert push(trend, minute, temp) == 0
 
 
-@pytest.mark.parametrize("change", [{"source": "other"}, {"goal": 20.1}, {"minute": 27}])
+@pytest.mark.parametrize("change", [{"source": "other"}, {"goal": 19.85}, {"minute": 27}])
 def test_a_new_sensor_goal_or_gap_restarts_observation(change):
     trend = CoolingTrend()
     for m in range(20):
@@ -103,6 +103,7 @@ def test_ineligible_cycle_discards_the_trend(block):
     room._overdrive = OverdriveState()
     room._overdrive_settings = lambda: {"catchup_overdrive_k": 1}
     room._tunables = {}
+    room._config = {"occupancy_sensor": "binary_sensor.study"}
     for m in range(22):
         now = T0 + timedelta(minutes=m)
         d = OTCoordinatorData(

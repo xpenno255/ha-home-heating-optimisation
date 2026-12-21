@@ -1293,10 +1293,13 @@ async def test_quiet_air_sensor_is_fresh_while_its_device_reports(
     _, c, calls = await start(hass, controlled)
     await handover(c)
     freezer.tick(timedelta(minutes=31))
-    # The thermostat keeps reporting; only the room air sensor has gone quiet.
-    hass.states.async_set(
-        "climate.study", "auto", hass.states.get("climate.study").attributes, force_update=True
-    )
+    # The thermostat keeps reporting; only the room air sensor has gone quiet. While the
+    # thermostat still bears its reading out, the room is merely steady.
+    steady = hass.states.get("climate.study").attributes
+    hass.states.async_set("climate.study", "auto", steady, force_update=True)
+    assert c.guard_reason("study") is None
+    # The room moves on and the quiet reading does not: it is no longer to be written on.
+    hass.states.async_set("climate.study", "auto", {**steady, "current_temperature": 18.6})
     assert c.guard_reason("study") == "room temperature stale"
     hass.states.async_set("sensor.air_humidity", 55)
     assert c.guard_reason("study") is None

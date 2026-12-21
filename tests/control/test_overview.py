@@ -1,5 +1,6 @@
 """The rooms overview sensor behind the HHO rooms card."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 from homeassistant.core import State
@@ -14,6 +15,8 @@ from custom_components.home_heating_optimisation.control.overview import (
 )
 from tests.control.test_runtime import controlled as controlled  # noqa: F401 - fixture
 from tests.control.test_runtime import start
+
+STUDY = {"current_temperature": 18, "temperature": 20}
 
 
 async def test_overview_carries_each_room_and_the_boiler(hass, controlled, sources):  # noqa: F811
@@ -100,17 +103,60 @@ def test_an_overshoot_stays_an_overshoot():
     assert cool([reading(None, 20.4, None)], "schedule", (20.0, 0.0)) == ("schedule", (20.0, 0.0))
 
 
-def test_a_spreading_lift_stands_in_for_the_overdrive():
-    def lift(spread, overdrive, mode="active", preheating=False):
-        return spread_lift(
-            SimpleNamespace(
-                spread_k=spread, overdrive_k=overdrive, spread_mode=mode, preheating=preheating
-            )
-        )
+async def test_a_spreading_lift_stands_in_for_the_overdrive(  # noqa: F811
+    hass, controlled, sources, freezer
+):
+    """The card shows the lift exactly when the target sent to Evohome carries it."""
+    hass.states.async_set("climate.study", "auto", {"current_temperature": 18, "temperature": 20})
+    entry, c, calls = await start(hass, controlled)
+    await handover(c)
+    await c.set_mode("study", "active")
+    room = c.rooms["study"]
+    settings = {"catchup_overdrive_k": 1.0, "overdrive_strength": 1.0, "overdrive_period_min": 10}
+    room._overdrive_settings = lambda: settings
+    goal = room.data.air_setpoint
 
-    assert lift(0.6, 0.2) == 0.6 and lift(0.0, -0.5) == 0.0
-    assert lift(0.3, 0.5) is None and lift(None, -0.5) is None
-    assert lift(0.6, 0.2, mode="shadow") is None and lift(0.6, 0.2, preheating=True) is None
+    async def lift(spread, over, mode="active", brake=None):
+        room._spread_hint = lambda _now: (spread, mode)
+        real, room._overdrive_now = room._overdrive_now, None
+
+        def overdrive(d, *args, **kwargs):
+            d.brake_cap_k = brake
+            return real(d, *args, **kwargs)
+
+        room._overdrive_now = overdrive
+        hass.states.async_set("sensor.air", round(goal + over, 1), {"unit_of_measurement": "°C"})
+        freezer.tick(timedelta(minutes=11))
+        hass.states.async_set("climate.study", "auto", STUDY, force_update=True)
+        await room.async_refresh()
+        room._overdrive_now = real
+        return spread_lift(room.data)
+
+    assert await lift(0.6, 0.0) == 0.6 and await lift(0.0, 0.4) == 0.0
+    assert await lift(0.3, -0.5) is None and await lift(None, 0.4) is None
+    assert await lift(0.6, 0.0, mode="shadow") is None
+    # Predictive braking takes the lift off again, so the card no longer shows one.
+    assert await lift(0.6, 0.0, brake=-0.3) is None and room.data.spread_k == 0.6
+
+
+async def test_a_quiet_house_is_published_again_before_the_card_calls_it_stale(  # noqa: F811
+    hass, controlled, sources, freezer
+):
+    entry, c, calls = await start(hass, controlled)
+    await c.refresh()
+    await hass.async_block_till_done()
+    room = c.rooms["study"]
+    settled = hass.states.get(ENTITY_ID)
+    freezer.tick(timedelta(minutes=4))
+    room.async_update_listeners()
+    assert hass.states.get(ENTITY_ID).last_updated == settled.last_updated
+    freezer.tick(timedelta(minutes=2))
+    room.async_update_listeners()
+    after = hass.states.get(ENTITY_ID)
+    assert after.last_updated > settled.last_updated
+    assert after.attributes["rooms"] == settled.attributes["rooms"]
+    # The recorder keeps none of it.
+    assert {"checked_at", "rooms"} <= RoomsOverviewSensor._unrecorded_attributes
 
 
 def test_cooling_marks_survive_a_restart():

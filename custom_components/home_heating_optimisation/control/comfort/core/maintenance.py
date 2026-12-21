@@ -9,14 +9,22 @@ LOOKAHEAD = timedelta(minutes=20)
 MAX_GAP = timedelta(minutes=6)
 MAX_PUSH_K = 0.3
 EARLY_MARGIN_K = 0.1
+# The air goal is rounded to 0.1 K and flickers between two values as the weather moves.
+# That is the same goal: only a larger change starts the history again.
+GOAL_FLICKER_K = 0.1
 
 
 class CoolingTrend:
-    """Keep only continuous observations for one sensor and one air goal."""
+    """Keep only continuous observations for one sensor and one air goal.
+
+    ``_key`` is the sensor and the goal the history began under; ``_goal`` is the goal now,
+    which may flicker around it and is the one every forecast is judged against.
+    """
 
     def __init__(self):
         self._samples: deque[tuple[datetime, float]] = deque()
         self._key = None
+        self._goal = None
         self._last_start: datetime | None = None
         self._brake = None
         self._active = False
@@ -28,10 +36,13 @@ class CoolingTrend:
 
     def observe(self, now, source, goal, air):
         samples = self._samples
-        key = (source, goal)
-        if self._key != key or (samples and not timedelta() <= now - samples[-1][0] <= MAX_GAP):
+        key = self._key
+        same = key and key[0] == source and abs(key[1] - goal) <= GOAL_FLICKER_K + 1e-6
+        if not same or (samples and not timedelta() <= now - samples[-1][0] <= MAX_GAP):
             self.clear()
-        self._key = key
+        if not samples:
+            self._key = (source, goal)
+        self._goal = goal
         while samples and now - samples[0][0] > HISTORY:
             samples.popleft()
         # Extra refreshes within a minute must not give one reading more weight.
@@ -57,7 +68,7 @@ class CoolingTrend:
 
     def _forecast_cap(self, now, limit):
         """Cap the zone push only on a sustained approach to the air goal."""
-        goal = self._key[1]
+        goal = self._goal
         air = self._samples[-1][1]
         if air < goal - 0.3 - 1e-6:
             return None
@@ -129,7 +140,7 @@ class CoolingTrend:
         span = (now - self._samples[0][0]).total_seconds() / 60
         if span < 20:
             return None
-        goal = self._key[1]
+        goal = self._goal
         air = self._samples[-1][1]
         # Project to the next call plus a small allowance for radiator response.
         horizon = min(20, opportunity.wait_min + 4)
