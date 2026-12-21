@@ -32,7 +32,9 @@ from .policy import (
     read_allowed,
     read_mode,
     read_params,
+    schedule_key,
     session_due,
+    session_missed,
     temperature_value,
     usable,
 )
@@ -47,10 +49,15 @@ SETTLE_SECONDS = 90
 CONFIRM_SECONDS = 300
 QUICK_ATTEMPTS = 3
 SLOW_RETRY_SECONDS = 1800
-MAX_ATTEMPTS = 6
+# A raise the controller never showed is sent this many times in all.
+RAISE_ATTEMPTS = 3
 # Unknown actuator state this long past the deadline raises a repair.
 UNKNOWN_GRACE = timedelta(minutes=15)
 ISSUE_RESTORE = "dhw_schedule_restore"
+ISSUE_WEEKLY = "dhw_weekly_incomplete"
+# Water heater modes only the owner sets (our own cutoff hold is told apart).
+OWNER_MODES = (*TEMPORARY_MODES, "permanent_override", "advanced_override")
+CHANGED_BY_OTHERS = "target changed by someone else"
 # Visitor mode without an end time holds the higher target for up to this long per check.
 VISITOR_OPEN_END = timedelta(days=365)
 STATES = (
@@ -78,6 +85,8 @@ class DhwSchedule:
         self.evidence = None
         self.issue = False
         self.last_block = None
+        # Why the session now due has not opened: (day, deliberate reason or None).
+        self._waiting = None
         self._unsub = []
         self._task = None
         self._step_lock = asyncio.Lock()
@@ -89,6 +98,7 @@ class DhwSchedule:
 
     async def initialise(self):
         await self.store.load()
+        await self._arm()
         txn = self.store.data["transaction"]
         if txn is not None:
             # A restart never resumes a weekly elevated session; it is restored instead.
@@ -102,12 +112,33 @@ class DhwSchedule:
             if txn.get("restore_sent_at"):
                 self._restore_sent = self._since(txn["restore_sent_at"], SLOW_RETRY_SECONDS)
 
+    async def _arm(self):
+        """Keep when this schedule was set up over restarts, so a missed start opens late."""
+        data = self.store.data
+        if not usable(self.cfg) or not self.cfg["weekdays"]:
+            armed, data["weekly_problem"] = None, None
+        else:
+            key, armed = schedule_key(self.cfg), data["armed"]
+            try:
+                known = armed["key"] == key and datetime.fromisoformat(armed["since"]).tzinfo
+            except KeyError, TypeError, ValueError:
+                known = False
+            if not known:
+                armed = {"key": key, "since": _now()}
+            self.armed_since = datetime.fromisoformat(armed["since"])
+        if armed != data["armed"]:
+            data["armed"] = armed
+            await self.store.save()
+        if data["weekly_problem"]:
+            self._raise_weekly_issue(data["weekly_problem"])
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_WEEKLY)
+
     def _since(self, stamp, cap):
         age = (dt_util.utcnow() - datetime.fromisoformat(stamp)).total_seconds() if stamp else 0
         return self._mono() - min(max(age, 0), cap)
 
     def start(self):
-        self.armed_since = dt_util.utcnow()
         entities = [e for e in self._entities() if e]
         if entities:
             self._unsub.append(async_track_state_change_event(self.hass, entities, self._changed))
@@ -176,6 +207,7 @@ class DhwSchedule:
                 self._notify()
 
     async def _step(self, now):
+        await self._check_missed(now)
         txn = self.store.data["transaction"]
         if txn is not None:
             await self._progress(txn, now)
@@ -201,11 +233,113 @@ class DhwSchedule:
         if data["applied_revision"] != cfg["revision"]:
             await self._baseline(now)
             return
-        due = session_due(
-            now, cfg, dt_util.get_default_time_zone(), self.armed_since, data["consumed"]
-        )
-        if due is not None:
+        if (due := self._due(now)) is not None:
             await self._open(*due, now)
+
+    # -- the weekly session's record ---------------------------------------
+
+    def _due(self, now):
+        return session_due(
+            now,
+            self.cfg,
+            dt_util.get_default_time_zone(),
+            self.armed_since,
+            self.store.data["consumed"],
+        )
+
+    def session_waiting(self, entity, now):
+        """A weekly session for this water heater is due and may open: our own hot water
+        hold must make way for it."""
+        cfg, data = self.cfg, self.store.data
+        return (
+            self.store.ready
+            and usable(cfg)
+            and cfg["water_heater_entity"] == entity
+            and data["transaction"] is None
+            and data["applied_revision"] == cfg["revision"]
+            and not self._visitor_live(now)
+            and not self._paused(now)
+            and self._due(now) is not None
+            and self._guard(entity) is None
+        )
+
+    def raised_target(self, entity):
+        """The higher target requested for this water heater, seen by HA yet or not."""
+        txn = self.store.data["transaction"]
+        if txn is None or txn["phase"] == "restoring" or self._entity(txn) != entity:
+            return None
+        return txn["raised"]["setpoint"] if txn.get("raised") else None
+
+    def _own_hold(self):
+        cutoff = getattr(self.heating, "dhw_cutoff", None)
+        return cutoff is not None and cutoff.hold_until is not None
+
+    def _deliberate(self, now):
+        """Why the owner's own choice keeps the weekly session from running, or None."""
+        controls = self.heating.controls
+        if controls is not None and (reason := controls.passive_reason()):
+            return reason
+        if self._visitor_live(now):
+            return "visitor mode"
+        if self._paused(now):
+            return CHANGED_BY_OTHERS
+        mode = read_mode(self._state(self.cfg["water_heater_entity"]))
+        if mode in OWNER_MODES and not self._own_hold():
+            return "hot water override"
+        return None
+
+    async def _check_missed(self, now):
+        """Record a scheduled session that never opened, once it no longer can."""
+        data = self.store.data
+        if not self.store.ready or not usable(self.cfg):
+            return
+        if (due := self._due(now)) is not None:
+            # Still possible: remember what is in the way in case it never opens.
+            self._waiting = (due[0], self._deliberate(now))
+            return
+        zone = dt_util.get_default_time_zone()
+        day = session_missed(now, self.cfg, zone, self.armed_since, data["consumed"])
+        if day is None:
+            return
+        if self._waiting is not None and self._waiting[0] == day:
+            skipped = self._waiting[1]
+        else:
+            skipped = self._deliberate(now)
+        data["consumed"] = day.isoformat()
+        self._weekly(day.isoformat(), "missed", skipped)
+        await self.store.save()
+
+    def _weekly(self, day, outcome, skipped=None):
+        """Note how a weekly session went; anything short of complete raises a repair,
+        except a session the owner's own choice kept from running."""
+        data = self.store.data
+        data["weekly"] = {
+            "day": day,
+            "outcome": outcome,
+            "skipped": None if outcome == "complete" else skipped,
+        }
+        self._journal("weekly", data["weekly"])
+        if outcome == "complete":
+            data["weekly_problem"] = None
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_WEEKLY)
+        elif skipped is None:
+            data["weekly_problem"] = {"day": day, "outcome": outcome}
+            self._raise_weekly_issue(data["weekly_problem"])
+
+    def _raise_weekly_issue(self, problem):
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ISSUE_WEEKLY,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_WEEKLY,
+            translation_placeholders={
+                "day": str(problem.get("day")),
+                "outcome": str(problem.get("outcome")).replace("_", " "),
+                "target": f"{self.cfg['high_target']:g}",
+            },
+        )
 
     def _state(self, entity):
         return self.hass.states.get(entity) if entity else None
@@ -248,7 +382,7 @@ class DhwSchedule:
         txn = self._transaction("baseline", entity, now, None, now, params, normal)
         txn["phase"] = "restoring"
         self.store.data["transaction"] = txn
-        if not await self.store.save():
+        if not await self.store.save(verify=True):
             self.store.data["transaction"] = None
             self._block("DHW schedule state could not be saved")
             return
@@ -287,7 +421,11 @@ class DhwSchedule:
             self._block("water heater parameters unavailable")
             return
         if read_mode(state) in TEMPORARY_MODES:
-            self._block("a manual DHW override is active")
+            self._block(
+                "waiting for our own hot water hold to end"
+                if self._own_hold()
+                else "a manual DHW override is active"
+            )
             return
         if abs(params["setpoint"] - cfg["normal_target"]) >= 0.01:
             # Someone else changed the target; never overwrite it.
@@ -299,9 +437,10 @@ class DhwSchedule:
         previous = dict(self.store.data)
         self.store.data["consumed"] = day.isoformat()
         self.store.data["transaction"] = txn
-        if not await self.store.save():
+        if not await self.store.save(verify=True):
             self.store.data = {**previous, "consumed": day.isoformat()}
             self._record(txn, "storage_failed")
+            self._weekly(day.isoformat(), "storage_failed")
             return
         self.evidence = Evidence()
         self._observe()
@@ -377,7 +516,7 @@ class DhwSchedule:
         txn = self._transaction("visitor", entity, now, None, deadline, params, restore, raised)
         # Durable intent before any command.
         self.store.data["transaction"] = txn
-        if not await self.store.save():
+        if not await self.store.save(verify=True):
             self.store.data["transaction"] = None
             self._block("DHW schedule state could not be saved")
             return
@@ -415,6 +554,31 @@ class DhwSchedule:
             # Someone else changed it; visitor mode gives way and the weekly schedule is untouched.
             await self._end(txn, "external_change")
             await self._visitor_end("external_change")
+            return
+        await self._confirm_raise(txn, params)
+
+    async def _confirm_raise(self, txn, params):
+        """Send a raise again when the controller still shows the old target: radio
+        messages get lost. Never once the raise has been seen, nor over another value."""
+        if params is None or txn.get("observed"):
+            return
+        if params_equal(params, txn["raised"]):
+            txn["observed"] = True
+            await self.store.save()
+            return
+        attempts = txn.get("raise_attempts", 1)
+        if attempts >= RAISE_ATTEMPTS or not self._settled(CONFIRM_SECONDS):
+            return
+        result = await self._write(
+            txn,
+            txn["raised"],
+            [txn["original"]],
+            restore=False,
+            temporary_ok=txn["kind"] == "visitor",
+        )
+        if result in ("sent", "ambiguous", "rejected"):
+            txn["raise_attempts"] = attempts + 1
+            await self.store.save()
 
     @callback
     def _observe(self):
@@ -444,6 +608,7 @@ class DhwSchedule:
                 txn["kind"] = "visitor"
                 txn["deadline"] = (self.visitor_until() or now + VISITOR_OPEN_END).isoformat()
                 self.evidence = None
+                self._weekly(txn["day"], "kept_raised", "visitor mode")
                 await self.store.save()
         if txn["kind"] == "visitor" and txn["phase"] == "raised":
             await self._progress_visitor(txn, now)
@@ -457,6 +622,7 @@ class DhwSchedule:
             if self._settled() and params is not None and not self._candidate(txn, params):
                 await self._end(txn, "external_change", pause=True)
                 return
+            await self._confirm_raise(txn, params)
             outcome = self.evidence.result(self._mono())
             if outcome is None and now >= datetime.fromisoformat(txn["deadline"]):
                 outcome = self.evidence.deadline_outcome()
@@ -474,6 +640,12 @@ class DhwSchedule:
     async def _begin_restore(self, txn, outcome):
         txn["phase"] = "restoring"
         txn["outcome"] = outcome
+        params = read_params(self._state(self._entity(txn)))
+        if txn.get("observed") and params_equal(params, txn["restore"]):
+            # The raise was seen and is gone again without a restore from us.
+            txn["skipped"] = CHANGED_BY_OTHERS
+        else:
+            txn["skipped"] = self._deliberate(dt_util.utcnow())
         self.evidence = None
         await self.store.save()
         await self._restore(txn, dt_util.utcnow())
@@ -481,7 +653,9 @@ class DhwSchedule:
     async def _restore(self, txn, now, force=False):
         """Observe, then restore only from a value this transaction owns."""
         params = read_params(self._state(self._entity(txn)))
-        if params is not None and params_equal(params, txn["restore"]):
+        # A raise never seen may still have been applied: send the normal target once anyway.
+        unseen = txn["kind"] != "baseline" and not txn.get("observed") and not txn["attempts"]
+        if params is not None and params_equal(params, txn["restore"]) and not unseen:
             if self._settled() and not force:
                 await self._end(txn, txn.get("outcome") or "baseline_ok")
             return
@@ -504,8 +678,6 @@ class DhwSchedule:
                 return
         if txn["attempts"] >= QUICK_ATTEMPTS:
             self._raise_issue(txn)
-        if txn["attempts"] >= MAX_ATTEMPTS:
-            return
         # A baseline is a new setpoint choice and takes the full guard; recovering an
         # owned elevation only needs the integration to be running.
         recovery = txn["kind"] != "baseline"
@@ -584,6 +756,7 @@ class DhwSchedule:
         self.store.data["paused_day"] = day
         self.store.data["consumed"] = max(filter(None, (self.store.data["consumed"], day)))
         self.store.data["last"] = {"outcome": outcome, "day": day, "at": _now()}
+        self._weekly(day, outcome, CHANGED_BY_OTHERS)
         await self.store.save()
         self._journal("paused", {"outcome": outcome, "day": day})
 
@@ -601,6 +774,14 @@ class DhwSchedule:
             if data["paused"] == txn["revision"]:
                 data["paused"] = data["paused_day"] = None
         self._record(txn, outcome)
+        if txn["kind"] == "elevation":
+            # How the session itself ended, whatever happened while restoring after it.
+            if ended := txn.get("outcome"):
+                skipped = txn["skipped"] if "skipped" in txn else self._deliberate(dt_util.utcnow())
+            else:
+                ended = outcome
+                skipped = CHANGED_BY_OTHERS if outcome == "external_change" else None
+            self._weekly(txn["day"], ended, skipped)
         self._written = self._restore_sent = None
         self.evidence = None
         self.last_block = None
@@ -699,6 +880,8 @@ class DhwSchedule:
                 "active": self._visitor_live(dt_util.utcnow()),
             },
             "last": self.store.data["last"],
+            "weekly": self.store.data["weekly"],
+            "weekly_problem": self.store.data["weekly_problem"],
             "paused_day": self.store.data.get("paused_day") if self.status == "paused" else None,
             "blocked": self.last_block,
             "storage": self.store.status,

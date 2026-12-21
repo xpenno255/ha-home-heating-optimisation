@@ -22,6 +22,7 @@ from .cutoff_policy import (
     MAX_ATTEMPTS,
     MAX_HOLD,
     RENEW_BEFORE,
+    backoff,
     charge_temperature,
     cloud_override,
     cutoff_config,
@@ -59,6 +60,11 @@ class DhwCutoff:
         self.standby_reason = None
         # A stop the controller never echoed is not retried until this charge ends.
         self.gave_up = False
+        # Commands that failed in a row, and when the next one may be sent.
+        self.failures = 0
+        self.retry_at = None
+        # When a hold was last asked to end for a weekly session.
+        self.released_at = None
         # When this integration first saw the running charge (None between charges).
         self.charge_since = None
         self._unsub = []
@@ -109,6 +115,12 @@ class DhwCutoff:
         cfg = self.cfg
         heater = self.hass.states.get(cfg["water_heater_entity"])
         params = read_params(heater)
+        schedule = getattr(self.heating, "dhw", None)
+        raised = schedule and schedule.raised_target(cfg["water_heater_entity"])
+        if params is not None and raised:
+            # The controller's reply to a raise takes a minute; the charge starts sooner.
+            params = {**params, "setpoint": max(params["setpoint"], raised)}
+        weekly = schedule and schedule.session_waiting(cfg["water_heater_entity"], now)
         mode = heater.attributes.get("mode") if heater is not None else None
         cylinder = self.hass.states.get(cfg["cylinder_temp_entity"])
         temperature = recent_temperature(cylinder, now)
@@ -117,12 +129,20 @@ class DhwCutoff:
         if demand is False:
             self.gave_up = False
             self.charge_since = None
+            if self.hold_until is None:
+                self.failures, self.retry_at = 0, None
         elif demand is True and self.charge_since is None:
             self.charge_since = now
         if self.hold_until is not None and now >= self.hold_until:
             self._clear()
         if self.hold_until is not None:
-            await self._held(now, mode, temperature, params)
+            if weekly:
+                await self._make_way(now, mode, temperature)
+            else:
+                await self._held(now, mode, temperature, params)
+            return
+        if weekly:
+            self.standby_reason = "the weekly hot water session is starting"
             return
         current = read_mode(heater)
         if current != "follow_schedule":
@@ -167,6 +187,20 @@ class DhwCutoff:
             return
         await self._hold(now, temperature, params)
 
+    async def _make_way(self, now, mode, temperature):
+        """End our own hold so that the weekly higher-target session can open."""
+        if is_hold(mode):
+            if self.released_at is None or now - self.released_at >= CONFIRM:
+                if await self._send({"mode": "follow_schedule"}, "release", temperature):
+                    self.released_at = now
+        elif (
+            # Seen to have ended, or never echoed: then it may still be in force.
+            self.confirmed
+            or self.released_at is not None
+            or await self._send({"mode": "follow_schedule"}, "release", temperature)
+        ):
+            self._clear()
+
     async def _hold(self, now, temperature, params, action="stop"):
         request = {"mode": "temporary_override", "active": False, "duration": {"minutes": 60}}
         if await self._send(request, action, temperature, params):
@@ -182,13 +216,15 @@ class DhwCutoff:
             self.confirmed = False
 
     def _clear(self):
-        self.hold_until = self.hold_started = self.sent_at = None
+        self.hold_until = self.hold_started = self.sent_at = self.released_at = None
         self.confirmed = False
         self.attempts = 0
 
     async def _send(self, request, action, temperature, params=None):
         controls = self.heating.controls
         entity = self.cfg["water_heater_entity"]
+        if self.retry_at is not None and dt_util.utcnow() < self.retry_at:
+            return False
         if controls is None:
             self._block("control unavailable")
             return False
@@ -210,9 +246,12 @@ class DhwCutoff:
                         "ramses_cc", "set_dhw_mode", {"entity_id": entity, **request}, blocking=True
                     )
             except Exception as err:  # noqa: BLE001 - a timeout or RF fault may still apply
+                self.failures += 1
+                self.retry_at = dt_util.utcnow() + backoff(self.failures)
                 LOGGER.warning("DHW cutoff %s for %s failed: %s", action, entity, err)
                 self._event(action, {**data, "outcome": "failed", "error": type(err).__name__})
                 return False
+            self.failures, self.retry_at = 0, None
             LOGGER.info("DHW cutoff %s: %s at %s °C", action, entity, temperature)
             self._event(action, {**data, "outcome": "sent"})
             return True
@@ -266,5 +305,7 @@ class DhwCutoff:
             "stops_since_start": self.stops,
             "standby_reason": self.standby_reason,
             "blocked": self.last_block,
+            "failures": self.failures,
+            "retry_at": self.retry_at.isoformat() if self.retry_at else None,
             "last": self.last,
         }

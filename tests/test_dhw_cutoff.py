@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import patch
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from custom_components.home_heating_optimisation.const import DOMAIN, effective_config
@@ -452,3 +453,27 @@ async def test_reading_from_before_the_charge_never_stops_it(
     await tick(hass, freezer, cutoff)
     await tick(hass, freezer, cutoff, minutes=5)
     assert calls == []
+
+
+async def test_a_failing_command_backs_off(hass, controlled, sources, freezer):  # noqa: F811
+    _, cutoff, _ = await begin(hass, controlled)
+    calls = []
+
+    async def fail(call):
+        calls.append(dt_util.utcnow())
+        raise HomeAssistantError("radio")
+
+    hass.services.async_register("ramses_cc", "set_dhw_mode", fail)
+    hass.states.async_set("sensor.hw", 100)
+    for i in range(80):
+        cylinder(hass, 52 + i / 100)
+        await tick(hass, freezer, cutoff, seconds=30)
+    waits = [round((b - a).total_seconds() / 60) for a, b in zip(calls, calls[1:])]
+    assert waits == [1, 2, 4, 8, 15] and cutoff.report()["failures"] == 6
+    # Back to normal with the first one that works.
+    hass.services.async_register("ramses_cc", "set_dhw_mode", lambda call: None)
+    freezer.tick(timedelta(minutes=15))
+    hass.states.async_set("sensor.hw", 100, force_update=True)
+    cylinder(hass, 53)
+    await tick(hass, freezer, cutoff)
+    assert cutoff.hold_until is not None and cutoff.report()["failures"] == 0
