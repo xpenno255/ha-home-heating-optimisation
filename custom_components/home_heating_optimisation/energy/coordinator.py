@@ -8,7 +8,6 @@ import logging
 import zlib
 from datetime import datetime, timedelta, timezone
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_utc_time_change
 from homeassistant.helpers.storage import Store
@@ -18,6 +17,7 @@ from homeassistant.util import dt as dt_util
 from ..const import DOMAIN, SYSTEM_SOURCES
 from ..control.configuration import actuator_fingerprint
 from ..observations import read
+from ..stopping import async_listen_stop
 from .analysis import comparability, group_days, since_periods, summarise_period
 from .const import (
     ALLOCATIONS,
@@ -129,6 +129,12 @@ class EnergyStore:
             self.status = "storage_read_only"
             LOGGER.exception("Energy history could not be loaded; preserving the existing file")
 
+    def rename_entity(self, old, new):
+        """Follow a renamed meter entity, so its history and last reading stay its own."""
+        for item in [*(self.signature or []), *self.last_readings.values()]:
+            if isinstance(item, dict) and item.get("entity") == old:
+                item["entity"] = new
+
     def append(self, bucket):
         if self.buckets and self.buckets[-1]["time"] == bucket["time"]:
             self.buckets[-1] = bucket
@@ -201,7 +207,7 @@ class EnergyEvidence(DataUpdateCoordinator):
                     minute=list(range(0, 60, BUCKET_SECONDS // 60)),
                     second=0,
                 ),
-                self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop),
+                async_listen_stop(self.hass, self.stop),
             ]
         )
 

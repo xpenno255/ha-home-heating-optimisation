@@ -6,13 +6,9 @@ import pytest
 
 from custom_components.home_heating_optimisation.control.boiler.core.curve import (
     clamp,
-    cycling_guard_correction,
     demand_correction_step,
-    dhw_cycling_correction,
-    dhw_return_correction,
     dhw_target,
     heating_curve,
-    heating_target,
     return_ceiling_step,
     should_write,
 )
@@ -20,7 +16,6 @@ from custom_components.home_heating_optimisation.control.boiler.core.model impor
     CurveParams,
     DemandCorrectionParams,
     DemandCorrectionState,
-    DhwCyclingState,
     ReturnCorrectionState,
     WriteMemory,
 )
@@ -214,92 +209,23 @@ def test_return_ceiling_floor_and_long_gap_cap():
     ).correction == pytest.approx(-0.4)
 
 
-# --- cycling guard, heating (§3.2.4) -----------------------------------------
-
-
-def test_cycling_guard_below_threshold_is_zero():
-    assert cycling_guard_correction(2, 20.0) == 0.0
-
-
-def test_cycling_guard_high_demand_does_nothing():
-    assert cycling_guard_correction(4, 80.0) == 0.0
-
-
-def test_cycling_guard_low_demand_is_diagnostic():
-    assert cycling_guard_correction(4, 20.0) == 0
-
-
-def test_cycling_guard_no_demand_data_does_not_guess():
-    assert cycling_guard_correction(4, None) == 0
-
-
-# --- heating_target composition ----------------------------------------------
-
-
-def test_heating_target_combines_and_clamps():
-    demand = DemandCorrectionState(correction=8.0)
-    ret = ReturnCorrectionState(correction=-2.0)
-    value = heating_target(-3.0, demand, ret, -3.0)
-    # curve(-3)=55; 55+8-2-3=58, within [35,65]
-    assert value == pytest.approx(58.0)
-
-
-def test_heating_target_never_below_flow_min():
-    demand = DemandCorrectionState(correction=-8.0)
-    ret = ReturnCorrectionState(correction=-8.0)
-    value = heating_target(20.0, demand, ret, -3.0)  # curve clamps to 35 already
-    assert value == pytest.approx(35.0)
-
-
 # --- DHW target (§3.3) -------------------------------------------------------
 
 
 def test_dhw_target_basic_clamped():
-    value, state, issue = dhw_target(30.0, None, False, 0, DhwCyclingState(), T0)
-    assert value == pytest.approx(55.0)  # 30+20=50, clamped to dhw_flow_min 55
-    assert not issue and not state.holding
-
-    value2, _, _ = dhw_target(55.0, None, False, 0, DhwCyclingState(), T0)
-    assert value2 == pytest.approx(70.0)  # 55+20=75, clamped to dhw_flow_max 70
-
-    value3, _, _ = dhw_target(45.0, None, False, 0, DhwCyclingState(), T0)
-    assert value3 == pytest.approx(65.0)  # 45+20=65, within bounds
-
-
-def test_dhw_high_return_does_not_reduce_charge_target():
-    value, _, _ = dhw_target(55, 65, True, 4, DhwCyclingState(), T0)
-    assert value == 70
-    assert dhw_return_correction(65, True) == 0
-
-
-@pytest.mark.parametrize(
-    "state",
-    [
-        DhwCyclingState(),
-        DhwCyclingState(attempts=1, correction_k=-5),
-        DhwCyclingState(holding=True),
-    ],
-)
-def test_dhw_cycling_is_diagnostic_and_legacy_hold_clears(state):
-    correction, updated, issue = dhw_cycling_correction(state, 6, T0)
-    assert correction == 0 and not issue
-    assert updated == DhwCyclingState()
-    value, updated, issue = dhw_target(60, None, False, 6, state, T0)
-    assert value == 70 and not updated.holding and not issue
+    assert dhw_target(30.0) == pytest.approx(55.0)  # 30+20=50, clamped to dhw_flow_min 55
+    assert dhw_target(55.0) == pytest.approx(70.0)  # 55+20=75, clamped to dhw_flow_max 70
+    assert dhw_target(45.0) == pytest.approx(65.0)  # 45+20=65, within bounds
 
 
 def test_dhw_missing_sensor_uses_fallback_not_heating():
-    value, _, _ = dhw_target(None, None, False, 0, DhwCyclingState(), T0)
-    assert value == 70
-    value, _, _ = dhw_target(None, None, False, 0, DhwCyclingState(), T0, fallback=68)
-    assert value == 68
+    assert dhw_target(None) == 70
+    assert dhw_target(None, fallback=68) == 68
 
 
 def test_dhw_cylinder_target_preserves_completion_margin_without_exceeding_max():
-    value, _, _ = dhw_target(30, None, False, 0, DhwCyclingState(), T0, cylinder_target=60)
-    assert value == 65
-    value, _, _ = dhw_target(30, None, False, 0, DhwCyclingState(), T0, cylinder_target=75)
-    assert value == 70
+    assert dhw_target(30, cylinder_target=60) == 65
+    assert dhw_target(30, cylinder_target=75) == 70
 
 
 # --- hysteresis / min-hold (§3.2.6) ------------------------------------------

@@ -126,8 +126,7 @@ only a note; it does not adjust a valve, thermostat or boiler setting.
 
 ## Importing Radiator Analytics history
 
-Status (2026-09-20): implemented for issue #24; not yet run against a household
-store. Recorder backfill is not a substitute for the legacy store, which holds
+`import_history` and `retire_legacy_store` are for administrators only. Recorder backfill is not a substitute for the legacy store, which holds
 per-sample observations and the adjustment journal.
 
 Three response-only actions handle the legacy `.storage/radiator_analytics` file

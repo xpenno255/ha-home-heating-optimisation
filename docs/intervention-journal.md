@@ -1,6 +1,6 @@
 # Intervention journal
 
-Implemented 2026-09-20 (issue #17). The journal is a complete, event-by-event record of
+The journal is a complete, event-by-event record of
 what the controllers decided, what they asked Home Assistant to do, what the service
 layer reported, what the actuator read back, and what people changed. It complements
 the sampled controller context in [historical analytics](historical-analytics.md), which
@@ -30,9 +30,11 @@ observation sensor does not start a new era; rebinding an actuator does.
 
 Kinds: `decision`, `command_requested`, `command_sent`, `command_result`, `readback`,
 `manual_override`, `schedule_change`, `mode_change`, `handover`, `rollback`,
-`adjustment_note`, `gateway`, `energy`, `recommendation`, `trial`, `advisor_report`,
-`advisor_followup`, `migration`. The last eight are reserved for other features and
-are accepted by the API today.
+`adjustment_note`, `gateway`, `energy`, `recommendation`, `advisor_report`,
+`advisor_followup`, `migration`, `dhw_schedule`, `dhw_cutoff`, `dhw_anticycle`,
+`optimum`, `preheat`, `warmup_boost`, `sensor_watch`, `cycle_maintenance`,
+`circulation`. `trial` events come from a feature that was removed in v0.41.0; stored
+ones can still be read.
 
 ## What is recorded
 
@@ -119,7 +121,7 @@ response_variable: journal
 
 `hours` defaults to 24 and is capped at 720. The response is
 `{"events", "count", "truncated", "status"}` with at most 2,000 events (the most
-recent are kept). `include_private: true` adds the note text; by default
+recent are kept). `include_private: true` (administrators only) adds the note text; by default
 `private_note` and other free-text keys are stripped, which is also how other
 features must consume the journal as evidence.
 

@@ -24,6 +24,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from ...stopping import async_listen_stop
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     CONF_BOILER_RELAY_ENTITY,
@@ -38,7 +39,6 @@ from .const import (
     CONF_DHW_FLOW_MAX,
     CONF_DHW_FLOW_MIN,
     CONF_DHW_PROGRESS_MINUTES,
-    CONF_DHW_RETURN_CEILING,
     CONF_DHW_TARGET,
     CONF_DHW_TIMEOUT_MINUTES,
     CONF_FLOW_MAX,
@@ -64,7 +64,6 @@ from .const import (
     DEFAULT_DHW_FLOW_MAX,
     DEFAULT_DHW_FLOW_MIN,
     DEFAULT_DHW_PROGRESS_MINUTES,
-    DEFAULT_DHW_RETURN_CEILING,
     DEFAULT_DHW_TARGET,
     DEFAULT_DHW_TIMEOUT_MINUTES,
     DEFAULT_FLOW_MAX,
@@ -76,7 +75,10 @@ from .const import (
     DEFAULT_OVERRIDE,
     DEFAULT_RETURN_CEILING,
     DOMAIN,
+    MISSING_INPUT_REPAIR_MINUTES,
+    OUTDOOR_FALLBACK_C,
     OVERRIDE_AUTO,
+    OVERRIDE_HOLD,
     OVERRIDE_SHADOW,
     ROOM_DESIGN_TEMP,
     UPDATE_INTERVAL_SECONDS,
@@ -120,7 +122,6 @@ from .core.efficiency import (
 )
 from .core.model import (
     CurveParams,
-    DhwCyclingState,
     DhwParams,
     HysteresisParams,
     ManualHoldParams,
@@ -137,6 +138,7 @@ from .core.policy import (
     decide_write,
     detect_manual_hold,
     infer_dhw_demand,
+    is_off,
     zone_max_demand,
 )
 from .core.warmup import (
@@ -178,6 +180,12 @@ STARTUP_HOLD_MAX_AGE = timedelta(minutes=15)
 CATCHUP_RESTORE_MAX_AGE = timedelta(minutes=30)
 # ... and survive this long without room readings, which take a few minutes to arrive.
 CATCHUP_RESTORE_GRACE = timedelta(minutes=10)
+# A readback equal to a target sent this recently is our own, however late it shows.
+OWN_VALUE_AGE = timedelta(minutes=5)
+# The boiler falls back to its dial about this long after the last write.
+DRIVING_AGE = timedelta(minutes=3)
+# After a start, how long a pending burn-period restore may wait for set-up to finish.
+AC_SETUP_WAIT = timedelta(minutes=10)
 
 UNAVAILABLE = ("unknown", "unavailable", "", None)
 
@@ -216,6 +224,10 @@ class BFCCoordinatorData:
     dhw_issue_raised: bool = False
     # Raw inputs
     outdoor_temp: float | None = None
+    # The outdoor temperature the curve used, and why: live, held (the last reading) or
+    # fallback (a fixed cold day, once the reading has been missing for too long).
+    outdoor_used: float | None = None
+    outdoor_source: str = "live"
     current_flow: float | None = None
     heat_demand: float | None = None
     aggregate_heat_demand: float | None = None
@@ -223,6 +235,7 @@ class BFCCoordinatorData:
     hw_relay_demand: float | None = None
     cylinder_temp: float | None = None
     max_flow: float | None = None
+    max_flow_source: str = "live"  # held: the last known limit while the entity is missing
     live_setpoint: float | None = None
     requested_target: float | None = None
     confirmed_setpoint: float | None = None
@@ -407,7 +420,10 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         self._return_filtered: float | None = None
         self._return_filter_at: datetime | None = None
         self._manual_hold_state = ManualHoldState()
-        self._prev_mode: Mode = Mode.OFF
+        # Flow targets sent in the last minutes: [(value, when)].
+        self._own_values: list[tuple[float, datetime]] = []
+        # Since when an input the boiler needs has been missing.
+        self._missing_since: dict[str, datetime] = {}
         self._efficiency_interrupted_start: datetime | None = None
         self._efficiency_seen_start: datetime | None = None
         self._efficiency_observed_inputs = False
@@ -433,6 +449,21 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             name="Boiler Flow Control",
             update_interval=timedelta(seconds=UPDATE_INTERVAL_SECONDS),
         )
+        entry.async_on_unload(async_listen_stop(hass, self._async_flush))
+
+    async def _async_flush(self, _event=None) -> None:
+        """Save what the store holds; never raises (it runs while stopping)."""
+        if not self._store.ready:
+            return
+        try:
+            await self._hub.async_save()
+        except Exception:  # noqa: BLE001 - stopping must go on
+            _LOGGER.warning("BFC: boiler state could not be saved while stopping", exc_info=True)
+
+    async def async_shutdown(self) -> None:
+        await super().async_shutdown()
+        async with self._cycle_lock:
+            await self._async_flush()
 
     # ------------------------------------------------------------------
     # Properties used by entities
@@ -446,6 +477,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
     def enabled(self, value: bool) -> None:
         if value != self._enabled:
             self._auto_control = ControlState()
+            self._forget_setpoint()
         self._enabled = value
         self._store.set("enabled", value)
 
@@ -458,8 +490,15 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         if value != self._override:
             self._auto_control = ControlState()
             self._shadow_control = ControlState()
+            self._forget_setpoint()
         self._override = value
         self._store.set("mode_override", value)
+
+    def _forget_setpoint(self) -> None:
+        """Start afresh with the live setpoint: whatever it shows after a change of mode is
+        not a hand change, and choosing a mode ends a manual hold."""
+        self._manual_hold_state = ManualHoldState()
+        self._confirmed_target = self._pending_since = None
 
     async def async_save_settings(self) -> None:
         await self._store.async_save()
@@ -641,7 +680,22 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         catchup_on = cfg["catchup_minutes"] is not None
         enabled = bool((dhw_on or catchup_on) and cfg["anticycle_entity"])
         entity = cfg["anticycle_entity"] if enabled else store.get("anticycle_entity")
-        first, self._ac_first = self._ac_first, False
+        if (
+            self._ac_first
+            and pending
+            and now - self._started_at < AC_SETUP_WAIT
+            and not self._write_guard()
+        ):
+            # The first cycles after a start run before writes are allowed: wait for that
+            # instead of failing the restore and retrying it ten minutes later.
+            d.dhw_anticycle_normal = store.get("anticycle_normal")
+            d.dhw_anticycle_state = "restoring"
+            return
+        # Straight after a start, unless a charge may be running that has not reported yet.
+        first = self._ac_first and not (
+            self._config.get(CONF_HW_RELAY_DEMAND_ENTITY) and d.hw_relay_demand is None
+        )
+        self._ac_first = False
         want, reason = None, None
         if enabled and d.dhw_active and dhw_on:
             want, reason = float(cfg["anticycle_minutes"]), "dhw"
@@ -686,15 +740,23 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                 and current is not None
                 and abs(current - target) > 0.01
             ):
+                saved = pending
                 if not pending:
                     store.set("anticycle_normal", current)
                     store.set("anticycle_entity", entity)
                     store.set("anticycle_pending", True)
-                    await store.async_save()
-                    pending = True
+                    # Never lowered unless the value to put back is safely on disk.
+                    saved = await store.async_save(
+                        verify=("anticycle_normal", "anticycle_entity", "anticycle_pending")
+                    )
+                    if saved:
+                        pending = True
+                    else:
+                        store.set("anticycle_pending", False)
+                        self._ac_journal("blocked", {"reason": "state could not be saved"})
                 # Also moves between the charge and catch-up values without a restore.
                 self._ac_retried = self._ac_restoring = False
-                if await self._ac_write(entity, target, now, "set", reason):
+                if saved and await self._ac_write(entity, target, now, "set", reason):
                     self._ac_state = reason
                 else:
                     self._ac_next_try = now + timedelta(minutes=10)
@@ -710,9 +772,10 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             elif (
                 self._ac_expected is None
                 and not waiting
+                and current is not None
                 and (first or now - self._ac_off_since >= timedelta(minutes=2))
             ):
-                if current is not None and abs(current - normal) < 0.01:
+                if abs(current - normal) < 0.01:
                     store.set("anticycle_pending", False)
                     self._ac_state = "normal"
                     await store.async_save()
@@ -811,12 +874,83 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             return None
         return self._startup_target
 
+    def _fill_missing_inputs(self, d, now, outdoor_minutes, driving) -> None:
+        """Stand-ins for a missing outdoor reading or flow limit, so that writing goes on.
+
+        Without a write the boiler falls back to its dial, usually far too hot. The outdoor
+        temperature (often an internet service) is held for as long as a silent sensor's
+        reading would have counted, then a fixed cold day is assumed. The flow limit is a
+        setting: the last known one stands. A repair follows when either stays missing.
+        """
+        store = self._store
+        if d.outdoor_temp is not None:
+            state = self._state(self._config.get(CONF_OUTDOOR_TEMP_ENTITY))
+            at = state.last_reported or state.last_updated
+            store.set("outdoor_good", {"value": d.outdoor_temp, "at": at.isoformat()})
+            d.outdoor_used = d.outdoor_temp
+        else:
+            good = store.get("outdoor_good") or {}
+            at = dt_util.parse_datetime(str(good.get("at") or ""))
+            if at is not None and timedelta(0) <= now - at <= timedelta(minutes=outdoor_minutes):
+                d.outdoor_used, d.outdoor_source = float(good["value"]), "held"
+                d.fallbacks.append("outdoor temperature missing: using the last reading")
+            else:
+                d.outdoor_used, d.outdoor_source = OUTDOOR_FALLBACK_C, "fallback"
+                d.fallbacks.append(
+                    f"outdoor temperature missing: assuming {OUTDOOR_FALLBACK_C:g} °C"
+                )
+        entity = self._config.get(CONF_MAX_FLOW_ENTITY)
+        known = store.get("max_flow_good") or {}
+        if d.max_flow is not None:
+            # A dial at "off" is not a limit to go by later. The earlier limit is dropped too:
+            # should the entity then go missing, nothing is sent until it is back.
+            off = d.max_flow < self._manual_hold_params().off_below
+            good = None if off else {"entity": entity, "value": d.max_flow}
+            if store.get("max_flow_good") != good:
+                store.set("max_flow_good", good)
+        elif entity:
+            d.max_flow_source = "missing"
+            if known.get("entity") == entity:
+                d.max_flow, d.max_flow_source = float(known["value"]), "held"
+                d.fallbacks.append("maximum flow missing: using the last known limit")
+        for key, missing, source in (
+            ("boiler_outdoor_missing", d.outdoor_temp is None, CONF_OUTDOOR_TEMP_ENTITY),
+            ("boiler_max_flow_missing", d.max_flow_source != "live", CONF_MAX_FLOW_ENTITY),
+        ):
+            if not missing or not driving:
+                self._missing_since.pop(key, None)
+                ir.async_delete_issue(self.hass, DOMAIN, key)
+            elif now - self._missing_since.setdefault(key, now) >= timedelta(
+                minutes=MISSING_INPUT_REPAIR_MINUTES
+            ):
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    key,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=key,
+                    translation_placeholders={"entity": str(self._config.get(source))},
+                )
+
+    def _held_setpoint(self, by_hand, live, memory, now) -> float:
+        """The flow the ``hold`` mode keeps: what the boiler was running at when it was
+        chosen, or since set by hand. Stored, so a restart keeps it."""
+        value = by_hand if by_hand is not None else self._store.get("hold_setpoint")
+        if value is None:
+            at = memory.last_written_at
+            ours = at is not None and timedelta(0) <= now - at <= DRIVING_AGE
+            off = live < self._manual_hold_params().off_below
+            # A boiler turned off by hand has no flow to keep: use our last one, if any.
+            value = memory.last_written_setpoint if ours or off else live
+        self._store.set("hold_setpoint", value)
+        return value
+
     def _dhw_params(self) -> DhwParams:
         return DhwParams(
             dhw_delta=self._tunables[CONF_DHW_DELTA],
             dhw_flow_min=self._opt(CONF_DHW_FLOW_MIN, DEFAULT_DHW_FLOW_MIN),
             dhw_flow_max=self._opt(CONF_DHW_FLOW_MAX, DEFAULT_DHW_FLOW_MAX),
-            dhw_return_ceiling=self._opt(CONF_DHW_RETURN_CEILING, DEFAULT_DHW_RETURN_CEILING),
         )
 
     def _hysteresis_params(self) -> HysteresisParams:
@@ -826,7 +960,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
     def _manual_hold_params(self) -> ManualHoldParams:
         return ManualHoldParams(
-            hold_minutes=self._opt(CONF_MANUAL_HOLD_MINUTES, DEFAULT_MANUAL_HOLD_MINUTES)
+            hold_minutes=self._opt(CONF_MANUAL_HOLD_MINUTES, DEFAULT_MANUAL_HOLD_MINUTES),
+            off_below=self._opt(CONF_FLOW_MIN, DEFAULT_FLOW_MIN),
         )
 
     # ------------------------------------------------------------------
@@ -1211,10 +1346,12 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         routine = not decision.target_changed
         self._journal("command_requested", {**command, "outcome": "requested"}, routine=routine)
         if not self._write_guard():
+            self._last_write_failure = "blocked"
             self._journal("command_result", {**command, "outcome": "blocked"})
             return False
         entity_id = self._config.get(CONF_FLOW_SETPOINT_ENTITY)
         if not entity_id:
+            self._last_write_failure = "no_actuator"
             self._journal("command_result", {**command, "outcome": "no_actuator"})
             return False
         value = decision.setpoint  # already constrained; memory uses this same value
@@ -1224,6 +1361,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             value = value * 9 / 5 + 32
         elif unit == "K":
             value += 273.15
+        now = dt_util.utcnow()
+        self._own_values = [v for v in self._own_values if now - v[1] < OWN_VALUE_AGE]
+        self._own_values.append((decision.setpoint, now))
         try:
             async with asyncio.timeout(ACTUATOR_CALL_TIMEOUT):
                 await self.hass.services.async_call(
@@ -1545,11 +1685,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
     async def async_reset_dhw_cycling(self) -> None:
         """Clear charge diagnostics while retaining the existing button ID."""
-        self._hub.set_dhw_cycling(DhwCyclingState())
         self._charge = ChargeMonitor()
         ir.async_delete_issue(self.hass, DOMAIN, "dhw_charge_problem")
-        await self._hub.async_save()
-        ir.async_delete_issue(self.hass, DOMAIN, "dhw_cycling_unfixable")
         await self.async_request_refresh()
 
     # ------------------------------------------------------------------
@@ -1592,7 +1729,10 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             # before a stand-down, which may have lasted a fortnight.
             self._auto_control = ControlState()
             self._shadow_control = ControlState()
+            self._forget_setpoint()
         override = self._active_override
+        # Whether this cycle writes the flow setpoint (``hold`` keeps writing one value).
+        driving = self._enabled and override != OVERRIDE_SHADOW
         control = self._control
         d = BFCCoordinatorData(
             enabled=self._enabled,
@@ -1621,10 +1761,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             CONF_MAX_FLOW_ENTITY, None
         )  # a static setting, not a periodic measurement
         d.burner_power = demand(cfg.get(CONF_BURNER_POWER_ENTITY), 5)
-        if d.burner_power is not None and d.burner_power > 0:
-            self._hub.last_burner_power = d.burner_power
-        if d.outdoor_temp is None:
-            disabled.append("heating curve disabled (outdoor temperature unavailable or stale)")
+        self._fill_missing_inputs(d, now, outdoor_freshness, driving)
         if cfg.get(CONF_HEATING_ACTIVE_ENTITY) is None:
             disabled.append("cycling guard disabled (no heating-active sensor)")
         if d.burner_power is None:
@@ -1733,17 +1870,16 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
         # Confirm device readback separately from a successful HA service call.
         memory = self._hub.write_memory()
+        # Nothing sent yet since a start, a change of mode or a stand-down.
+        untried = self._confirmed_target is None and self._pending_since is None
         if (
             memory.last_written_setpoint is not None
             and abs(d.live_setpoint - memory.last_written_setpoint) <= 0.5
         ):
             self._confirmed_target, self._pending_since = memory.last_written_setpoint, None
-        elif (
-            memory.last_written_setpoint is not None
-            and self._confirmed_target is None
-            and self._pending_since is None
-        ):
+        elif memory.last_written_setpoint is not None and untried:
             self._pending_since = now
+        confirmed = self._pending_since is None and self._confirmed_target is not None
         d.confirmed_setpoint = self._confirmed_target
         d.write_status = (
             "pending_readback"
@@ -1754,16 +1890,39 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         )
         if self._pending_since and now - self._pending_since >= timedelta(minutes=3):
             d.write_status = "unconfirmed_readback"
-        manual = False
-        if self._pending_since is None and self._confirmed_target is not None:
+        manual = off = False
+        hold_params = self._manual_hold_params()
+        if d.max_flow is not None and d.max_flow < hold_params.off_below:
+            # The dial is at "off": no write is possible, and what the setpoint shows now or
+            # when the dial is turned back up is not a flow set by hand.
+            self._forget_setpoint()
+        elif driving:
+            was_off = is_off(self._manual_hold_state, hold_params)
+            low = d.live_setpoint < hold_params.off_below
             manual, self._manual_hold_state = detect_manual_hold(
-                d.live_setpoint,
+                d.live_setpoint if confirmed or was_off or (untried and low) else None,
                 memory.last_written_setpoint,
                 d.max_flow,
                 now,
                 self._manual_hold_state,
-                self._manual_hold_params(),
+                hold_params,
+                tuple(v for v, at in self._own_values if now - at < OWN_VALUE_AGE),
             )
+            off = manual and is_off(self._manual_hold_state, hold_params)
+            if was_off and not manual:
+                # Start afresh: judge the setpoint again once our next write shows.
+                self._confirmed_target, self._pending_since = None, now
+        # A flow that is kept whatever the curve says: set by hand, or the ``hold`` mode's.
+        kept = self._manual_hold_state.value if manual and not off else None
+        if override == OVERRIDE_HOLD:
+            kept = self._held_setpoint(kept, d.live_setpoint, memory, now)
+            if not off:
+                manual, self._manual_hold_state = False, ManualHoldState()
+        elif self._store.get("hold_setpoint") is not None and (
+            # Not while the mode itself is still being restored after a start.
+            self._override != OVERRIDE_HOLD and self._write_guard()
+        ):
+            self._store.set("hold_setpoint", None)
         d.manual_hold_active = manual
         if self._journal_changed("manual", manual):
             self._journal(
@@ -1786,7 +1945,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         physical_mode = decide_mode(
             ModeInputs(True, bool(d.heat_demand and d.heat_demand > 0), d.dhw_active, False)
         )
-        operating = self._enabled and override != "hold" and not manual
+        operating = self._enabled and override != OVERRIDE_HOLD and not manual
         heating_active = operating and physical_mode is Mode.HEATING
         if heating_active:
             control.heating_since = control.heating_since or now
@@ -1830,9 +1989,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         # Require circulation evidence, not just a room asking for heat.
         circulating = self._is_on(cfg.get(CONF_HEATING_ACTIVE_ENTITY), freshness=5) is True
         curve_params = self._curve_params()
-        d.curve = (
-            heating_curve(d.outdoor_temp, curve_params) if d.outdoor_temp is not None else None
-        )
+        d.curve = heating_curve(d.outdoor_used, curve_params)
         floor_limited = (
             d.curve is not None
             and d.curve + d.demand_correction + control.return_trim.correction
@@ -1875,13 +2032,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         if d.dhw_active:
             params = self._dhw_params()
             fallback = self._opt(CONF_DHW_FALLBACK_FLOW, params.dhw_flow_max)
-            target, _, _ = dhw_target(
+            target = dhw_target(
                 None if self._charge.fallback else d.cylinder_temp,
-                None,
-                False,
-                0,
-                DhwCyclingState(),
-                now,
                 params,
                 cylinder_target=d.cylinder_target,
                 fallback=fallback,
@@ -1901,6 +2053,11 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         if held is not None and target is not None:
             target = held
             d.fallbacks.append("start-up: holding the previous flow target while readings settle")
+        if kept is not None:
+            # A low hand-set heating flow must not stop the cylinder from charging.
+            target = kept
+            if d.dhw_active:
+                target = max(kept, self._dhw_params().dhw_flow_min, d.cylinder_target + 5)
 
         constraints = self._setpoint_constraints(d.max_flow)
         if cfg.get(CONF_MAX_FLOW_ENTITY) and d.max_flow is None:
@@ -1958,8 +2115,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
         was_dhw = control.previous_mode in (Mode.DHW, Mode.DHW_AND_HEATING)
         transition = was_dhw != d.dhw_active
-        policy_memory = control.virtual_memory if override != OVERRIDE_AUTO else memory
-        if override != OVERRIDE_AUTO and policy_memory.last_written_setpoint is None:
+        shadow = override == OVERRIDE_SHADOW
+        policy_memory = control.virtual_memory if shadow else memory
+        if shadow and policy_memory.last_written_setpoint is None:
             policy_memory = memory
         bounded_old = None
         if constraints is not None and policy_memory.last_written_setpoint is not None:
@@ -1982,13 +2140,18 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             and policy_memory.last_written_setpoint is not None
             and policy_memory.last_written_setpoint < d.cylinder_target + 5
         )
+        if off:
+            # Turned off by hand: never written over while it shows, nor repeated.
+            disabled.append("flow set below the heating minimum by hand: taken as off, no writes")
+            target = None
         decision = decide_write(
             mode,
             target,
             Override(override),
             policy_memory,
             now,
-            exempt_hysteresis=transition
+            exempt_hysteresis=kept is not None
+            or transition
             or limits_changed
             or fallback_needed
             or completion_needed
@@ -2015,7 +2178,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                     "heat_demand": d.heat_demand,
                     "dhw_active": d.dhw_active,
                     "outcome": "shadow"
-                    if override != OVERRIDE_AUTO
+                    if shadow
                     else "command_requested"
                     if d.action != Action.NONE.value
                     else "no_action",
@@ -2047,6 +2210,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
                 )
         elif decision.action is Action.WRITE:
             d.write_status = self._last_write_failure
+        elif driving and target is None:
+            # Nothing is being sent: the boiler falls back to its dial within minutes.
+            d.write_status = "suspended"
         d.confirmed_setpoint = self._confirmed_target
         d.last_written_setpoint, d.last_write = (
             self._hub.last_written_setpoint,
@@ -2069,7 +2235,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             )
         if wrote_ok or (override == "shadow" and operating and decision.would_write is not None):
             control.previous_mode = physical_mode
-        self._prev_mode, self._last_max_flow = mode, d.max_flow
+        self._last_max_flow = d.max_flow
         await self._dhw_anticycle(d, now)
-        await self._hub.async_save()
+        await self._hub.async_save(now)
         return d

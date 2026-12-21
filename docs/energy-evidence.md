@@ -1,4 +1,4 @@
-# Metered energy evidence (issue #25, 20 September 2026)
+# Metered energy evidence
 
 Metered energy is the evidence foundation that any later savings evaluation must
 stand on. This page describes what the integration records, what it refuses to
@@ -31,7 +31,7 @@ Each bucket stores, per meter, the counter delta as kWh and a quality:
 | quality | meaning |
 | --- | --- |
 | `ok` | consecutive readings within the cadence |
-| `gap` | delta kept, but the interval was longer than 7.5 minutes; excluded from coverage |
+| `gap` | delta kept, but the interval was longer than 7.5 minutes; excluded from coverage. Up to an hour it counts in the day's kWh; over a longer one the day is not known, so it does not |
 | `rollover` | the counter wrapped at a decade boundary; the delta is recovered arithmetically |
 | `reset` | the counter went backwards without a plausible wrap; energy lost, none invented |
 | `unit_unknown` | the sensor unit is not understood; no kWh |
@@ -44,7 +44,7 @@ Each bucket also carries context: time-weighted space-heating share, DHW share,
 mean outdoor temperature, the configuration era, and an intervention flag. The era
 is a short hash of the actuator bindings when control is configured, otherwise
 `observation`. The intervention flag is set when the journal (issue #17) holds a
-`command_sent`, `mode_change`, `manual_override`, `adjustment_note` or `trial`
+`command_sent`, `mode_change`, `manual_override`, `adjustment_note` or (older) `trial`
 event in the bucket; without a journal it stays false.
 
 When both heating and DHW were active in a bucket, `allocation` is `unknown`. The

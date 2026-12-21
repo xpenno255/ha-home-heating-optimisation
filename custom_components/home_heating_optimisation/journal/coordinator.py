@@ -10,13 +10,13 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from enum import Enum
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HassJob, callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from ..const import VERSION
 from ..control.configuration import actuator_fingerprint
+from ..stopping import async_listen_stop
 from .const import (
     DEFAULT_LEVEL,
     KINDS,
@@ -106,9 +106,7 @@ class Journal:
         if not self.enabled:
             return
         await self.store.load()
-        self.entry.async_on_unload(
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop)
-        )
+        self.entry.async_on_unload(async_listen_stop(self.hass, self.stop))
 
     @property
     def status(self):

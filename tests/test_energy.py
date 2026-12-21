@@ -64,7 +64,8 @@ def test_unit_conversions_and_unknown_units():
 def test_delta_ok_gap_reset_and_rollover():
     ok = meter_delta(reading(100.0, 0), reading(100.4, 5), SPEC)
     assert ok == {"kwh": pytest.approx(0.4), "quality": "ok", "source_changed": False}
-    assert meter_delta(reading(100.0, 0), reading(101.0, 30), SPEC)["quality"] == "gap"
+    gap = meter_delta(reading(100.0, 0), reading(101.0, 30), SPEC)
+    assert gap["quality"] == "gap" and gap["gap_seconds"] == 1800
     reset = meter_delta(reading(100.0, 0), reading(0.3, 5), SPEC)
     assert reset["quality"] == "reset" and reset["kwh"] is None
     rollover = meter_delta(reading(99998.5, 0), reading(1.5, 5), SPEC)
@@ -137,6 +138,20 @@ def day_buckets(
         }
         for i in range(count)
     ]
+
+
+def test_energy_over_a_short_gap_counts_in_the_day_but_not_in_coverage():
+    def total(**gap):
+        buckets = day_buckets(0, count=100)
+        reading = {"kwh": 2.0, "quality": "gap", "source_changed": False, **gap}
+        buckets[-1]["meters"] = {"fuel_input": reading}
+        (day,) = group_days(buckets, "UTC", ["fuel_input"])
+        assert day["coverage_percent"] == round(100 * 99 / 288, 1)
+        return day["kwh"]["fuel_input"]
+
+    assert total(gap_seconds=1800) == pytest.approx(11.9)
+    assert total(gap_seconds=7200) == pytest.approx(9.9)  # which day it fell on is unknown
+    assert total() == pytest.approx(9.9)  # stored before the length was kept
 
 
 def test_group_days_and_clean_pair_is_comparable():

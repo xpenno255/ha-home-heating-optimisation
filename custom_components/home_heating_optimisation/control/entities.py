@@ -1,6 +1,6 @@
 """Control diagnostics and independent modes, owned by the consolidated entry."""
 
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
@@ -10,7 +10,9 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from ..analytics.observations import INTENT_ATTRIBUTES
 from ..const import DOMAIN, NAME, VERSION
+from .boiler.coordinator import BFCCoordinatorData
 from .boiler.core.efficiency import (
     GROSS_CONVERSION_FACTOR,
     MODEL_VERSION,
@@ -19,6 +21,43 @@ from .boiler.core.efficiency import (
     STARTUP_MINUTES,
 )
 from .runtime import BOILER_SENSORS, ROOM_SENSORS
+
+# The decision sensors carry the whole decision as live attributes. The Recorder keeps the
+# readings, targets and reasons people look back at, but not what changes on every cycle
+# without saying anything (each such change stores the whole set again), nor what has its
+# own sensor or journal event.
+ROOM_UNRECORDED = frozenset(
+    {
+        "last_run",
+        "air_heard_at",
+        "air_reported_at",
+        "air_evidence_at",
+        "readback_hint",
+        "schedule_next_retry_at",
+        "geometry_warnings",
+        "glazed_area_m2",
+        "total_area_m2",
+    }
+)
+BOILER_UNRECORDED = frozenset(
+    {
+        "last_run",
+        "circulation",
+        "cycling",
+        "efficiency_rolling",
+        "estimated_efficiency_24h",
+        "estimated_efficiency_7d",
+        "estimated_efficiency_adjusted_24h",
+        "estimated_efficiency_adjusted_7d",
+        "burner_starts_24h",
+        "mean_burn_minutes_24h",
+    }
+)
+# The boiler mode sensor already records the decision; its flow setpoint twin only needs
+# what the analytics history reads back (see analytics.observations.intent).
+FLOW_SETPOINT_UNRECORDED = frozenset(
+    {f.name for f in fields(BFCCoordinatorData)} | {"activation_block"}
+) - set(INTENT_ATTRIBUTES)
 
 
 def _state_attributes(data):
@@ -86,6 +125,26 @@ class ControlSensor(ControlEntity, SensorEntity):
                 "occupancy_offset": data.occupancy_offset,
             }
         return {}
+
+
+class RoomStateSensor(ControlSensor):
+    _unrecorded_attributes = ROOM_UNRECORDED
+
+
+class BoilerModeSensor(ControlSensor):
+    _unrecorded_attributes = BOILER_UNRECORDED
+
+
+class BoilerFlowSetpointSensor(ControlSensor):
+    _unrecorded_attributes = FLOW_SETPOINT_UNRECORDED
+
+
+# Home Assistant reads the unrecorded attributes from the class, not from the entity.
+CONTROL_SENSORS = {
+    "state": RoomStateSensor,
+    "mode": BoilerModeSensor,
+    "flow_setpoint": BoilerFlowSetpointSensor,
+}
 
 
 class BoilerEfficiencySensor(ControlSensor):
@@ -245,9 +304,12 @@ def sensors(controls):
                 "7d",
             ),
         ]
-        + [ControlSensor(controls, "boiler", key, unit) for key, unit in BOILER_SENSORS.items()]
         + [
-            ControlSensor(controls, rid, key, unit)
+            CONTROL_SENSORS.get(key, ControlSensor)(controls, "boiler", key, unit)
+            for key, unit in BOILER_SENSORS.items()
+        ]
+        + [
+            CONTROL_SENSORS.get(key, ControlSensor)(controls, rid, key, unit)
             for rid in controls.rooms
             for key, unit in ROOM_SENSORS.items()
         ]

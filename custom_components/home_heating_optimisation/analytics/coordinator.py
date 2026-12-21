@@ -7,7 +7,6 @@ from dataclasses import asdict
 from datetime import timedelta
 from functools import partial
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
@@ -20,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN
 from ..observations import watched_entities
+from ..stopping import async_listen_stop
 from .analyzer import compare_windows, compute_analytics
 from .backfill import async_backfill
 from .const import SAMPLE_SECONDS
@@ -127,7 +127,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
                     self.schedule_refresh,
                     timedelta(minutes=self.config.get("update_interval_minutes", 15)),
                 ),
-                self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop),
+                async_listen_stop(self.hass, self.stop),
             ]
         )
         self.task = self.entry.async_create_background_task(

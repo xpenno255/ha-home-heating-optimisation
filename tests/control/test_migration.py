@@ -15,6 +15,7 @@ from custom_components.home_heating_optimisation.control.migration import (
     copy_survey,
     handover,
     preview,
+    rollback,
 )
 from tests.control.test_runtime import controlled as controlled
 from tests.control.test_runtime import start
@@ -150,3 +151,47 @@ async def test_idle_manual_boost_is_allowed_but_running_boost_blocks(hass, contr
     script.is_on = True
     assert not c.can_write("study")
     hass.data.pop("script")
+
+
+async def test_removed_legacy_entries_count_as_retired(hass, controlled, sources):
+    """Deleting the old integrations must not lock heating control out after a rollback."""
+    controlled["control"]["legacy_entries"] = ["deleted-long-ago"]
+    controlled["control"]["source_hash"] = "fingerprint of entries that no longer exist"
+    _, c, _ = await start(hass, controlled)
+    c.settings.set("ownership", "ready")
+    c.settings.set("disabled_legacy", ["deleted-long-ago"])
+    await c.set_mode("study", "active")
+
+    result = await rollback(c)
+    assert result["restored_entry_count"] == 0
+    assert result["removed_entries"] == ["deleted-long-ago"]
+    assert c.rooms["study"].mode == "shadow"
+    with pytest.raises(ServiceValidationError):
+        await c.set_mode("study", "active")
+
+    result = await handover(c)
+    assert result["status"] == "handover_complete_shadow"
+    assert result["removed_entries"] == ["deleted-long-ago"]
+    await c.set_mode("study", "active")
+    assert c.rooms["study"].mode == "active"
+
+
+async def test_a_remaining_active_legacy_entry_still_blocks_handover(hass, controlled, sources):
+    _, c, _ = await start(hass, controlled)
+    legacy = await legacy_fixture(hass, c)
+    c.config["legacy_entries"] = ["deleted-long-ago", *(e.entry_id for e in legacy)]
+    legacy[1].runtime_data = SimpleNamespace(override="auto")
+    with pytest.raises(ServiceValidationError, match="shadow before handover"):
+        await handover(c)
+    assert c.settings.get("ownership") != "ready"
+
+
+async def test_an_enabled_legacy_entry_unknown_to_the_import_blocks_handover(
+    hass, controlled, sources
+):
+    controlled["control"]["legacy_entries"] = ["deleted-long-ago"]
+    _, c, _ = await start(hass, controlled)
+    MockConfigEntry(domain="boiler_flow_control", data={}).add_to_hass(hass)
+    with pytest.raises(ServiceValidationError, match="still enabled"):
+        await handover(c)
+    assert c.settings.get("ownership") == "interrupted"

@@ -26,7 +26,6 @@ class HeatingCoordinator(DataUpdateCoordinator):
         self.gateways = None
         self.sensor_watch = None
         self.energy = None
-        self.trials = None
         self.dhw = None
         self.dhw_cutoff = None
         self.optimum = None
