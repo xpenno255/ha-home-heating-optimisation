@@ -9,7 +9,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, effective_config
-from .observations import make_snapshot, watched_entities
+from .observations import control_goals, make_snapshot, watched_entities
 from .survey import async_load_survey, evidence
 from .telemetry import Telemetry
 
@@ -50,6 +50,7 @@ class HeatingCoordinator(DataUpdateCoordinator):
             self.config,
             dt_util.utcnow(),
             self.hass.config.units.temperature_unit,
+            control_goals(self.controls),
         )
 
     async def _async_update_data(self):

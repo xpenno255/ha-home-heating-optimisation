@@ -9,6 +9,7 @@ from functools import partial
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
@@ -56,6 +57,9 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.state_reader = state_reader or hass.states.get
         self.entry = entry
         self.config = config
+        # The configuration plus where each room's own goal is recorded (see ``start``). Kept
+        # apart, since any change to the configuration itself starts a new history era.
+        self.capture_config = config
         self.sources = watched_entities(config)
         self.store = HistoryStore(hass, entry.entry_id)
         self.backfill_status = "pending"
@@ -84,14 +88,30 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         changed = {_event.data["entity_id"]} if hasattr(_event, "data") else set()
         before = self.source_states
         self.source_states = states
-        if should_capture(self.config, changed, before, states, now.timestamp(), self.last_capture):
+        config = self.capture_config
+        if should_capture(config, changed, before, states, now.timestamp(), self.last_capture):
             self.store.append(
-                snapshot(states, now, self.config, self.hass.config.units.temperature_unit)
+                snapshot(states, now, config, self.hass.config.units.temperature_unit)
             )
             self.last_capture = now.timestamp()
 
+    def with_goal_sensors(self):
+        """The configuration with each room's deficit sensor, which carries its air goal."""
+        registry = er.async_get(self.hass)
+
+        def sensor(room):
+            unique_id = f"{self.entry.entry_id}:room:{room['id']}:deficit"
+            return registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+
+        return {
+            **self.config,
+            "rooms": [{**r, "air_goal_sensor": sensor(r)} for r in self.config["rooms"]],
+        }
+
     @callback
     def start(self):
+        self.capture_config = self.with_goal_sensors()
+        self.sources = watched_entities(self.capture_config)
         self.capture()
         self.unsubscribers.extend(
             [
@@ -119,7 +139,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.backfill_status = "running"
         try:
             points, truncated, self.backfill_status = await async_backfill(
-                self.hass, self.config, now - timedelta(days=15), now
+                self.hass, self.capture_config, now - timedelta(days=15), now
             )
             await self.store.merge(points)
             self.store.truncated |= truncated
