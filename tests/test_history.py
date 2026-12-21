@@ -248,6 +248,25 @@ async def test_enabled_analytics_report_journal_coverage_and_unload(hass, config
         )
 
 
+async def test_capture_reads_the_goal_from_the_deficit_sensor_without_a_new_era(
+    hass, config, sources
+):
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    history = entry.runtime_data.analytics
+    await history.task
+    deficit = entity_id(hass, entry, "room:study:deficit")
+    assert deficit in history.sources
+    goal = {"air_goal": 20.4, "schedule_setpoint": 20.0, "preheating": False}
+    hass.states.async_set(deficit, 2.4, goal)
+    await hass.async_block_till_done()
+    zone = history.store.observations[-1]["zones"]["study"]
+    assert (zone["goal"], zone["schedule"], zone["preheat"]) == (20.4, 20.0, False)
+    # The era is named by the configuration alone, so taking the goal in did not start one.
+    assert history.store.signature == source_signature(history.config, "°C")
+    assert "air_goal_sensor" not in str(history.store.signature)
+
+
 async def test_the_retired_room_sensors_leave_the_registry_and_nothing_else_does(
     hass, config, sources
 ):
