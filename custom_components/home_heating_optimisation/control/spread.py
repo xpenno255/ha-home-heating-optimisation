@@ -95,6 +95,8 @@ class SpreadRoom:
     # How far below the target it is being driven to (its pre-heat goal while pre-heating),
     # for a room under control; None when that is unknown or the room does not count.
     short_k: float | None = None
+    # Predictive braking is holding the room's target down: its valve cannot answer the steer.
+    braking: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,6 +243,11 @@ def spread_step(state: SpreadState, rooms, inputs: SpreadInputs, now: datetime):
             target = lead_valve(floor) if room.room_id == lead else inputs.valve_pct
             targets[room.room_id] = target
             k, at = state.steer.get(room.room_id, (0.0, None))
+            if room.braking:
+                # The valve stays shut whatever the steer does: raising it now would only
+                # store up a lift that lands on a warm room once the braking ends.
+                steer[room.room_id] = (min(k, inputs.steer_max_k), at)
+                continue
             steer[room.room_id] = steer_step(
                 min(k, inputs.steer_max_k), at, room.valve, target, now, inputs.steer_max_k
             )
