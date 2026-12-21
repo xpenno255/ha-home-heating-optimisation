@@ -190,7 +190,49 @@ async def upgraded(hass, controlled, freezer, lead):  # noqa: F811
     plan = optimum.plans.pop("study")
     optimum.lead_bias = {optimum._lead_key("study", SWITCH): lead}
     optimum.models_before = {"study": optimum.fits["study"].model}
+    optimum.events["study"] = goal_events(4)
     return heating, optimum, plan
+
+
+def goal_events(count):
+    start = SWITCH.timestamp() - 86400
+    return [
+        {"start": start - n, "deficit": 3.0, "minutes": 75.0, "basis": "goal"} for n in range(count)
+    ]
+
+
+async def test_the_handover_waits_for_a_model_measured_against_the_goal(
+    hass,
+    controlled,  # noqa: F811
+    freezer,
+):
+    """Otherwise it is over just as the model changes, and the lead is counted twice."""
+    heating, optimum, _ = await upgraded(hass, controlled, freezer, 30.0)
+    key = optimum._lead_key("study", SWITCH)
+    optimum.events["study"] = goal_events(3)
+    ran = []
+    for day in range(6):
+        if day == 4:  # the fit now rests on the goal, and needs longer
+            optimum.events["study"] = goal_events(4)
+            fit = optimum.fits["study"]
+            slower = replace(fit.model, minutes_per_k=fit.model.minutes_per_k * 1.2)
+            optimum.fits["study"] = replace(fit, model=slower)
+        optimum.plans.pop("study", None)
+        await optimum.step()
+        plan = optimum.plans["study"]
+        ran.append(plan.start_at)
+        good = {"method": "nearest", "value": plan.goal}
+        done = replace(
+            plan, key=plan.key + day + 1, started=True, switch_temp=plan.goal, capture=good
+        )
+        optimum._learn_lead("study", done)  # on time every day
+        assert optimum.handover.get(key, 0.0) == (0.0 if day < 4 else 0.25 * (day - 3))
+    assert max(abs((start - ran[0]).total_seconds()) for start in ran) <= 60
+    # A lead set by hand before then still has the change ahead of it.
+    optimum.events["study"] = []
+    optimum.set_lead("study", key.split("|")[1], 24)
+    assert optimum.handover[key] == 0.0 and optimum.lead_bias[key] == 24.0
+    heating.analytics = None
 
 
 async def test_a_slower_model_does_not_add_to_the_lead_that_made_up_for_it(

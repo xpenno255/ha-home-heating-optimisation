@@ -242,10 +242,14 @@ def usable_events(events):
     So are those measured against the zone setpoint once enough were measured against the
     room's own goal: they made a pushed or sensor-matched room look faster than it is.
     """
-    goals = [e for e in events if e.get("basis") == "goal"]
-    if len(goals) >= MIN_GOAL_EVENTS:
-        return goals
+    if rests_on_goals(events):
+        return [e for e in events if e.get("basis") == "goal"]
     return [e for e in events if e.get("basis") == "goal" or e["minutes"] >= MIN_EVENT_MINUTES]
+
+
+def rests_on_goals(events) -> bool:
+    """Whether a fit of ``events`` uses only warm-ups measured against the air goal."""
+    return sum(e.get("basis") == "goal" for e in events) >= MIN_GOAL_EVENTS
 
 
 def _same_episode(anchor, other) -> bool:

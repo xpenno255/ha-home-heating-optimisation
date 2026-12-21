@@ -25,6 +25,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
+from ...optimum.model import next_switchpoints
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     AFTERNOON_END,
@@ -843,6 +844,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             sched = self._schedule_from_ramses(primary, record)
             if sched is not None:
                 origin = "ramses"
+                nxt_at, nxt_sp = self._next_from_ramses(primary, now, record)
         else:
             origin = "evohome"
             # Cloud lag: if the next switchpoint time has passed but evohome still reports the
@@ -856,6 +858,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     radio = self._schedule_from_ramses(primary, record)
                     if radio is not None:
                         sched, origin = radio, "ramses (cloud schedule out of date)"
+                        # Its next switchpoint too, or the room would not take up a pre-heat.
+                        nxt_at, nxt_sp = self._next_from_ramses(primary, now, record)
         if record:
             self._schedule_source = origin
         # Track schedule value changes so the policy can excuse a zone briefly lagging a switchpoint.
@@ -903,6 +907,13 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 hub.schedule_fetch_lock,
                 lambda: self._ramses_schedule(entity_id) is not None,
             )
+
+    def _next_from_ramses(self, entity_id, now: datetime, record: bool = True):
+        """``(when, setpoint)`` of the controller's next switchpoint, or two Nones."""
+        upcoming = next_switchpoints(
+            self._ramses_schedule(entity_id, record), dt_util.as_local(now), 1
+        )
+        return (dt_util.as_utc(upcoming[0][0]), upcoming[0][1]) if upcoming else (None, None)
 
     def _schedule_from_ramses(self, entity_id: str | None, record: bool = True) -> float | None:
         schedule = self._ramses_schedule(entity_id, record)
@@ -1733,6 +1744,38 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             return "off", False  # a plan for some other switchpoint
         return mode, True
 
+    def _end_window_setback(self, decision: Decision, inputs: PolicyInputs) -> Decision:
+        """Hand the room back when its next target cannot be sent after a window setback.
+
+        The setback goes out whatever the room sensor says; an ordinary target does not. With
+        a quiet sensor the room would stay at the setback until the override ran out.
+        """
+        held = inputs.memory.last_written_setpoint
+        if (
+            decision.action is not Action.WRITE
+            or decision.state is State.WINDOW_OPEN
+            or held is None
+            or abs(held - inputs.params.window_setpoint) > THERMOSTAT_STEP / 2
+            or self._write_guard(False) is None
+            or self._write_guard(True) is not None
+        ):
+            return decision
+        return replace(
+            decision,
+            action=Action.RELEASE,
+            setpoint=None,
+            reason=f"{decision.reason}; window closed, room sensor not usable: "
+            "back to the schedule",
+            memory=replace(
+                inputs.memory,
+                last_written_setpoint=None,
+                last_written_at=None,
+                window_open_since=decision.memory.window_open_since,
+                window_closed_at=decision.memory.window_closed_at,
+                window_override_engaged=decision.memory.window_override_engaged,
+            ),
+        )
+
     def _command_target(self, decision: Decision, zone: ZoneState) -> float | None:
         """The thermostat setpoint expected after a command.
 
@@ -2196,11 +2239,13 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             self._journal("decision", {"outcome": "cycle_timeout", "timeout_s": CYCLE_TIMEOUT})
             if self.data is not None:
                 return self._after_failure("cycle timed out")
+            self._count_failure("cycle timed out")
             raise UpdateFailed("control cycle timed out") from None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("OT %s: update failed", self.room_name)
             if self.data is not None:
                 return self._after_failure(f"update failed ({type(exc).__name__})")
+            self._count_failure(f"update failed ({type(exc).__name__})")
             raise UpdateFailed(str(exc)) from exc
 
     @property
@@ -2213,24 +2258,12 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         A failed room carries no temperatures or targets, so the boiler, heat spreading and
         the warm-up planner leave it out rather than act on figures that stopped moving.
         """
-        self._cycle_failures += 1
+        self._count_failure(what)
         if self._cycle_failures < CYCLE_FAILURES_MAX:
             note = f"{what}; showing last good data"
             if note not in self.data.fallbacks:
                 self.data.fallbacks = [*self.data.fallbacks, note]
             return self.data
-        if self._cycle_failures == CYCLE_FAILURES_MAX:
-            self._cooling.clear()
-            self._journal("decision", {"state": STATE_FAILED, "reason": what, "outcome": "failed"})
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                self._failure_issue,
-                is_fixable=False,
-                severity=ir.IssueSeverity.ERROR,
-                translation_key="room_control_failed",
-                translation_placeholders={"room": self.room_name, "error": what},
-            )
         self.air_observed = None
         failed = OTCoordinatorData(
             state=STATE_FAILED,
@@ -2245,6 +2278,22 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         )
         self._command_data(failed)
         return failed
+
+    def _count_failure(self, what: str) -> None:
+        """One more failed check in a row; the third is reported."""
+        self._cycle_failures += 1
+        if self._cycle_failures == CYCLE_FAILURES_MAX:
+            self._cooling.clear()
+            self._journal("decision", {"state": STATE_FAILED, "reason": what, "outcome": "failed"})
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._failure_issue,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="room_control_failed",
+                translation_placeholders={"room": self.room_name, "error": what},
+            )
 
     def _unconfirmed(self, now: datetime, zone: ZoneState, minutes: float) -> float | None:
         """A setpoint of ours that may be on the zone without our knowing, or None.
@@ -2520,7 +2569,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             )
             self._schedule_retry()
         else:
-            decision = decide(inputs)
+            decision = self._end_window_setback(decide(inputs), inputs)
         if decision.state not in (State.ACTIVE, State.SHADOW):
             self._cooling.clear()
             d.maintenance_push_k = 0.0

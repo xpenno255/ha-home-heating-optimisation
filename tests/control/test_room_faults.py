@@ -112,6 +112,36 @@ async def test_a_quiet_sensor_blocks_neither_a_release_nor_the_window_setback(  
     assert c.guard_reason("study", safe=True) == "complete legacy handover first"
 
 
+async def test_a_quiet_sensor_does_not_keep_the_window_setback(  # noqa: F811
+    hass, controlled, sources, freezer
+):
+    """It goes out whatever the sensor says, so it must end so too."""
+    entry, c, room, calls = await active(hass, controlled)
+    opened = False
+    room._any_on = lambda _ids: opened
+
+    async def minutes(count, temp):
+        for _ in range(count):
+            freezer.tick(timedelta(minutes=1))
+            last = commands(calls)[-1]
+            zone(hass, temp, last.get("setpoint", 20.0))
+            await room.async_refresh()
+
+    await minutes(35, 18)  # the sensor has said nothing since the start
+    opened = True
+    await minutes(15, 16.5)
+    assert room.data.state == "window_open" and commands(calls)[-1]["setpoint"] == 10
+    opened = False
+    sent = len(commands(calls))
+    await minutes(30, 16.5)
+    assert [x["mode"] for x in commands(calls)[sent:]] == ["follow_schedule"]
+    assert room.data.state != "manual"
+    # Once the sensor is back the room is controlled as before.
+    hass.states.async_set(AIR, 16.5, C, force_update=True)
+    await minutes(2, 16.5)
+    assert commands(calls)[-1]["setpoint"] > 18
+
+
 # -- commands that get lost -------------------------------------------------------------
 
 
@@ -222,6 +252,19 @@ async def test_an_automation_that_cannot_be_read_is_a_conflict_not_an_error(  # 
     assert c.dhw_automation_conflicts("water_heater.x") == ["automation.x"]
 
 
+async def test_a_room_that_never_had_a_good_check_is_reported_too(hass, controlled, sources):  # noqa: F811
+    entry, c, room, calls = await active(hass, controlled)
+
+    async def broken():
+        raise ValueError("no")
+
+    room._cycle, room.data = broken, None
+    issue = f"room_control_failed_{room.journal_room_id}"
+    for expected in (False, False, True):
+        await room.async_refresh()
+        assert (ir.async_get(hass).async_get_issue(DOMAIN, issue) is not None) is expected
+
+
 async def test_asking_why_a_room_is_blocked_writes_nothing(hass, controlled, sources):  # noqa: F811
     entry, c, room, calls = await active(hass, controlled)
     before = dict(room._store._data)
@@ -250,7 +293,10 @@ async def test_a_stuck_cloud_schedule_gives_way_to_the_controllers_own(  # noqa:
     room._store.set("ramses_schedule_saved_at", now.isoformat())
     assert room._schedule(now).schedule_setpoint == 21  # merely lagging
     later = now + timedelta(minutes=20)
-    assert room._schedule(later).schedule_setpoint == 16
+    stuck = room._schedule(later)
+    assert stuck.schedule_setpoint == 16
+    # Its next switchpoint comes from there too, or a pre-heat would never be taken up.
+    assert stuck.next_switchpoint_at > later and stuck.next_switchpoint_setpoint == 16
     room._store.set("ramses_schedule", None)
     assert room._schedule(later).schedule_setpoint == 21  # nothing better to go by
 

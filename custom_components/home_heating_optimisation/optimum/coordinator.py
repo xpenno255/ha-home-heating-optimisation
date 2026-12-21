@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from ..analytics.const import DEFAULT_TOLERANCE
 from .forecast import REFRESH, Forecast, parse_forecast
-from .learning import KEEP_EVENTS, RoomFit, dedup_events, fit_all
+from .learning import KEEP_EVENTS, RoomFit, dedup_events, fit_all, rests_on_goals
 from .model import (
     RoomModel,
     StartParams,
@@ -1116,7 +1116,9 @@ class Optimum:
         before = float(self.lead_bias.get(key, 0.0))
         after = round(max(LEAD_BIAS_MIN, min(LEAD_BIAS_MAX, float(minutes))), 1)
         self.lead_bias[key] = after
-        self.handover[key] = 1.0  # what is set by hand is meant on top of today's model
+        # What is set by hand is meant on top of today's model. Until that rests on the air
+        # goal it is still the old one in all but name, and the change is yet to come.
+        self.handover[key] = 1.0 if rests_on_goals(self.events.get(room_id, ())) else 0.0
         data = {"time_of_day": time_of_day, "before_minutes": before, "lead_bias_minutes": after}
         self._preheat_event("lead_set", room_id, data)
         self._save_soon()
@@ -1142,7 +1144,11 @@ class Optimum:
                 ran_with = before
                 if error is not None and gain > 0 and handing_over:
                     # The same start as this one had, put in terms of the next step's model.
-                    share = min(1.0, self.handover.get(key, 0.0) + HANDOVER_STEP)
+                    # The handover waits for the fit to rest on the air goal: before that
+                    # there is nothing new to hand over to, and the change would come whole.
+                    ready = rests_on_goals(self.events.get(room_id, ()))
+                    step = HANDOVER_STEP if ready else 0.0
+                    share = min(1.0, self.handover.get(key, 0.0) + step)
                     allowed = handover_minutes(plan.model_minutes, plan.model_minutes_then, share)
                     ran_with = plan.model_minutes + plan.lead_bias_minutes - allowed
                     self.handover[key] = share
