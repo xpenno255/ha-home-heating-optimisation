@@ -5,14 +5,29 @@ from copy import deepcopy
 from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import Event
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.selector import EntitySelector
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.home_heating_optimisation.const import DOMAIN
+from custom_components.home_heating_optimisation.config_flow import (
+    KEPT_SECTIONS,
+    HeatingOptionsFlow,
+)
+from custom_components.home_heating_optimisation.const import DOMAIN, SYSTEM_SOURCES
 from custom_components.home_heating_optimisation.source_identity import (
+    BOILER_FIELDS,
+    HUB_FIELDS,
+    OBSERVATION_FIELDS,
+    OBSERVATION_ROOM_FIELDS,
+    ROOM_CONTROL_FIELDS,
+    SECTION_FIELDS,
     async_handle_entity_registry_updated,
     async_register_source_identity,
     update_source_references,
 )
+from tests.control.test_runtime import controlled as controlled
+from tests.control.test_runtime import start
+from tests.test_energy import advance, freeze, metered, set_meter
+from tests.test_integration import setup
 
 
 def config_with_sources():
@@ -150,3 +165,82 @@ async def test_unrelated_rename_and_deletion_are_ignored(hass):
     assert await async_handle_entity_registry_updated(hass, unrelated) == 0
     assert await async_handle_entity_registry_updated(hass, removed) == 0
     assert dict(entry.data) == original
+
+
+async def test_every_entity_field_in_the_options_follows_a_rename(hass, controlled, sources):
+    """A new section, or a new entity field in one, must be added to the rename table."""
+    # control and mqtt_sources have a shape of their own and are handled by name.
+    assert set(SECTION_FIELDS) == set(KEPT_SECTIONS) - {"control", "mqtt_sources"}
+
+    entry, _, _ = await start(hass, controlled)
+    flow = HeatingOptionsFlow()
+    flow.hass = hass
+    flow.handler = entry.entry_id
+    menu = (await flow.async_step_init())["menu_options"]
+    # The mapping and control menus lead on to these forms.
+    known = {
+        "control_hub": HUB_FIELDS,
+        "control_boiler": BOILER_FIELDS,
+        "control_rooms": ROOM_CONTROL_FIELDS,
+        "system": (*OBSERVATION_FIELDS, *SYSTEM_SOURCES),
+        "room": OBSERVATION_ROOM_FIELDS,
+    }
+    for step in menu:
+        if step not in ("mapping", "control"):
+            known[step] = SECTION_FIELDS[step]
+    await flow.async_step_mapping()
+    flow.zones, flow.room_index, flow.pending = ["climate.study"], 0, {"rooms": []}
+    checked = 0
+    for step, fields in known.items():
+        form = await getattr(flow, f"async_step_{step}")()
+        assert form["type"] == "form", step
+        for key, field in form["data_schema"].schema.items():
+            if not isinstance(field, EntitySelector):
+                continue
+            name = str(key)
+            if step == "energy" and name.startswith("meter_"):
+                name = "meters"  # stored as a list, covered by the test below
+                assert update_source_references(
+                    {"energy": {"meters": [{"entity": "sensor.old"}]}}, "sensor.old", "sensor.new"
+                ) == {"energy": {"meters": [{"entity": "sensor.new"}]}}
+            else:
+                assert name in fields, f"{step}.{name} does not follow an entity rename"
+            checked += 1
+    assert checked > 40
+
+
+def test_every_section_field_is_rewritten():
+    old, new = "sensor.old", "sensor.new"
+    config = {
+        section: {field: [old] if field in LISTS else old for field in fields} | {"note": old}
+        for section, fields in SECTION_FIELDS.items()
+    }
+    updated = update_source_references(config, old, new)
+    for section, fields in SECTION_FIELDS.items():
+        for field in fields:
+            assert updated[section][field] == ([new] if field in LISTS else new), section
+        assert updated[section]["note"] == old
+
+
+LISTS = ("people", "work_zones", "gateway_entities")
+
+
+async def test_renaming_the_meter_keeps_its_history(hass, config, sources, freezer):
+    registry = er.async_get(hass)
+    registry.async_get_or_create("sensor", "test", "gas", suggested_object_id="gas")
+    freeze(hass, freezer)
+    set_meter(hass, 1000.0)
+    entry = await setup(hass, metered(config))
+    await advance(hass, freezer, 5)
+    set_meter(hass, 1000.5)
+    await advance(hass, freezer, 5)
+    before = [b["time"] for b in entry.runtime_data.energy.store.buckets]
+    assert len(before) >= 2
+
+    registry.async_update_entity("sensor.gas", new_entity_id="sensor.gas_total")
+    set_meter(hass, 1000.5, entity="sensor.gas_total")
+    await hass.async_block_till_done()
+    energy = entry.runtime_data.energy
+    assert energy.specs[0]["entity"] == "sensor.gas_total"
+    assert [b["time"] for b in energy.store.buckets][: len(before)] == before
+    assert energy.store.last_readings["fuel_input"]["entity"] == "sensor.gas_total"

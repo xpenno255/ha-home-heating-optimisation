@@ -11,6 +11,9 @@ open window and time outside the room's window are not the controller's result.
 
 from __future__ import annotations
 
+import statistics
+from datetime import date as Date
+from datetime import timedelta
 from math import isfinite
 
 BASE_C = 15.5  # degree-day base temperature
@@ -25,6 +28,13 @@ MAX_GAS_KW = 36.0  # no boiler here burns faster; a bigger jump is a counter fau
 METER_FRESH_MINUTES = 90.0
 METER_MAX_SILENCE_MINUTES = 120.0
 METER_MIN_COVERAGE = 0.9
+# With less of the day than this seen, its weather is too uncertain for gas per degree-day.
+MIN_DAY_COVERAGE = 0.75
+# Expected heating gas: a straight line through this house's own recent days.
+FIT_WINDOW_DAYS = 42
+FIT_MIN_DAYS = 14
+FIT_MIN_COVERAGE = 0.9
+FIT_MIN_SPREAD = 4.0  # degree-days between the mildest and coldest of them
 MAX_DAYS = 1100
 HELD_STATES = ("manual", "window_open")
 CONTROL_STATES = ("active", "preheat")
@@ -69,6 +79,7 @@ def empty_day(date: str) -> dict:
         "gas_unsplit": 0.0,
         "gas_meter": None,
         "meter_minutes": 0.0,
+        "meter_missed": False,
         "fire_minutes": 0.0,
         "fire_condensing_minutes": 0.0,
         "fire_return_sum": 0.0,
@@ -84,6 +95,10 @@ def _blank_room(name=None) -> dict:
         "error_sum": 0.0,
         "within": 0.0,
         "short": 0.0,
+        # Counted since 0.41, over their own minutes, so the day of the change is right too.
+        "side_minutes": 0.0,
+        "not_short": 0.0,
+        "over": 0.0,
         "short_degree_minutes": 0.0,
         "over_degree_minutes": 0.0,
         "held": 0.0,
@@ -153,6 +168,11 @@ def add_sample(
         room["error_sum"] += error * minutes
         if abs(error) <= TOLERANCE_K + 1e-9:
             room["within"] += minutes
+        room["side_minutes"] += minutes
+        if error >= -TOLERANCE_K - 1e-9:
+            room["not_short"] += minutes
+        if error > TOLERANCE_K + 1e-9:
+            room["over"] += minutes
         if error < -SHORT_K:
             room["short"] += minutes
         room["short_degree_minutes"] += max(0.0, -error) * minutes
@@ -326,14 +346,24 @@ def _ratio(part, whole, digits=3):
     return round(part / whole, digits) if whole else None
 
 
-def finalise(day: dict, burner: dict | None = None) -> dict:
-    """The day's row. Figures with nothing behind them are None, never zero."""
+def finalise(day: dict, burner: dict | None = None, length: float | None = None) -> dict:
+    """The day's row. Figures with nothing behind them are None, never zero.
+
+    ``length``: how many minutes of the day have passed, seen or not (all of them once it is
+    over). Without it the minutes that were seen are taken to be the whole.
+    """
+    length = max(length or 0.0, day["minutes"])
     # The boiler's own counter gives the split between heating and hot water. The billing
     # meter, when it covered the day, gives the amount, and the split is scaled to it.
     counter = day.get("gas")
-    meter_coverage = _ratio(min(day["meter_minutes"], day["minutes"]), day["minutes"])
+    meter_coverage = _ratio(min(day["meter_minutes"], length), length)
     meter = day.get("gas_meter")
-    metered = meter is not None and (meter_coverage or 0) >= METER_MIN_COVERAGE
+    # A reading that had to be thrown away leaves its gas out of the meter's figure.
+    metered = (
+        meter is not None
+        and (meter_coverage or 0) >= METER_MIN_COVERAGE
+        and not day["meter_missed"]
+    )
     gas, dhw, unsplit, source = counter, None, None, None
     if counter is not None:
         dhw, unsplit, source = day["gas_dhw"], day["gas_unsplit"], "boiler_counter"
@@ -343,13 +373,21 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
         dhw = dhw * scale if scale is not None else None
         unsplit = unsplit * scale if scale is not None else None
     heating = gas - dhw if gas is not None and dhw is not None else None
+    # The gas counters run on through an outage, so the weather has to cover it as well: the
+    # part not seen is taken to be like the part that was.
+    seen = _ratio(day["outdoor_minutes"], length) or 0.0
     degree_days = day["degree_minutes"] / 1440 if day["outdoor_minutes"] else None
-    rooms, total = {}, {"minutes": 0.0, "within": 0.0, "short_dm": 0.0, "over_dm": 0.0}
+    if seen >= MIN_DAY_COVERAGE:
+        degree_days *= length / day["outdoor_minutes"]
+    rooms = {}
+    total = dict.fromkeys(
+        ("minutes", "within", "side_minutes", "not_short", "over", "short_dm", "over_dm"), 0.0
+    )
     writes = 0
     for room_id, r in day["rooms"].items():
         writes += r["writes"]
-        total["minutes"] += r["minutes"]
-        total["within"] += r["within"]
+        for key in ("minutes", "within", "side_minutes", "not_short", "over"):
+            total[key] += r[key]
         total["short_dm"] += r["short_degree_minutes"]
         total["over_dm"] += r["over_degree_minutes"]
         rooms[room_id] = {
@@ -358,6 +396,8 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
             "mean_error_k": _ratio(r["error_sum"], r["minutes"], 2),
             "within": _ratio(r["within"], r["minutes"]),
             "short": _ratio(r["short"], r["minutes"]),
+            "not_short": _ratio(r["not_short"], r["side_minutes"]),
+            "over": _ratio(r["over"], r["side_minutes"]),
             "short_degree_hours": round(r["short_degree_minutes"] / 60, 2),
             "over_degree_hours": round(r["over_degree_minutes"] / 60, 2),
             "held_minutes": round(r["held"]),
@@ -397,13 +437,19 @@ def finalise(day: dict, burner: dict | None = None) -> dict:
         # Below one degree-day the ratio says more about the weather than the house.
         "heating_kwh_per_degree_day": (
             round(heating / degree_days, 2)
-            if heating is not None and degree_days is not None and degree_days >= 1
+            if heating is not None
+            and degree_days is not None
+            and degree_days >= 1
+            and seen >= MIN_DAY_COVERAGE
             else None
         ),
         "burner": burner,
         "condensing_share": _ratio(day["fire_condensing_minutes"], day["fire_minutes"]),
         "firing_return_c": _ratio(day["fire_return_sum"], day["fire_minutes"], 1),
         "comfort_within": _ratio(total["within"], total["minutes"]),
+        # The two sides of it: warm enough (no more than 0.3 K under), and over by more.
+        "comfort_not_short": _ratio(total["not_short"], total["side_minutes"]),
+        "comfort_over": _ratio(total["over"], total["side_minutes"]),
         "short_degree_hours": round(total["short_dm"] / 60, 2),
         "over_degree_hours": round(total["over_dm"] / 60, 2),
         "writes": writes,
@@ -438,6 +484,66 @@ def _arrivals(entries):
         }
         for a in entries
     ]
+
+
+def _fit_point(row):
+    """``(degree_days, heating gas)`` of a finished day fit to learn from, else None."""
+    degree_days, gas = _num(row.get("degree_days")), _num(row.get("gas_heating_kwh"))
+    if degree_days is None or gas is None:
+        return None
+    if (_num(row.get("coverage")) or 0) < FIT_MIN_COVERAGE:
+        return None
+    if (_num(row.get("passive_hours")) or 0) >= 1:  # stood down: not the house as usual
+        return None
+    return degree_days, gas
+
+
+def gas_fit(days, date: str) -> dict:
+    """Heating gas against degree-days over the ``FIT_WINDOW_DAYS`` before ``date``.
+
+    ``status`` is ``ok`` or why there is no line to give.
+    """
+    first = (Date.fromisoformat(date) - timedelta(days=FIT_WINDOW_DAYS)).isoformat()
+    points = [p for d in days if first <= d["date"] < date and (p := _fit_point(d)) is not None]
+    fit = {"status": "ok", "days": len(points)}
+    if len(points) < FIT_MIN_DAYS:
+        return {**fit, "status": "not enough data", "days_needed": FIT_MIN_DAYS}
+    xs, ys = zip(*points)
+    if max(xs) - min(xs) < FIT_MIN_SPREAD:
+        return {**fit, "status": "weather too alike"}
+    slope, base = statistics.linear_regression(xs, ys)
+    if slope <= 0:
+        return {**fit, "status": "gas does not follow the weather"}
+    misses = [y - base - slope * x for x, y in points]
+    return {
+        **fit,
+        "base_kwh": round(base, 1),
+        "kwh_per_degree_day": round(slope, 2),
+        "typical_miss_kwh": round(statistics.pstdev(misses), 1),
+        "degree_days_range": [min(xs), max(xs)],
+    }
+
+
+def with_expected_gas(row: dict, days) -> dict:
+    """A finished day's row with what the days before it say its heating should have used."""
+    fit = gas_fit(days, row["date"])
+    expected = None
+    degree_days = _num(row.get("degree_days"))
+    if (
+        fit["status"] == "ok"
+        and degree_days is not None
+        and (_num(row.get("coverage")) or 0) >= MIN_DAY_COVERAGE
+    ):
+        expected = max(0.0, fit["base_kwh"] + fit["kwh_per_degree_day"] * degree_days)
+    actual = _num(row.get("gas_heating_kwh"))
+    return {
+        **row,
+        "gas_expected_kwh": None if expected is None else round(expected, 1),
+        "gas_vs_expected_kwh": (
+            None if expected is None or actual is None else round(actual - expected, 1)
+        ),
+        "gas_fit": fit,
+    }
 
 
 def restore_day(stored) -> dict | None:

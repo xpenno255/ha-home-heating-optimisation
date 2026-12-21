@@ -1,26 +1,59 @@
-# Source entity identity
+# Source entities: quality, units and renames
+
+## Quality and units
+
+Each source-derived sensor includes `quality`, `source_entity` and
+`source_reported_at` attributes. Quality is `ok`, `not_configured`, `missing`,
+`unavailable`, `stale` or `invalid`. Bad inputs publish unknown values.
+
+- Temperature sensors must report °C, °F or K. Calculations use °C; HA can display
+  temperature entities in the user's preferred units.
+- Separate demand sensors use 0–100 with `%`, or a unitless fraction from 0–1.
+- Climate `heat_demand` is treated as a fraction from 0–1.
+- Nonfinite values, unsupported units and out-of-range demand are rejected.
+
+| Input | Maximum time since HA last received a report |
+| --- | --- |
+| Room air / demand | 30 minutes |
+| Outdoor temperature | 120 minutes |
+| Actual flow / return | 10 minutes |
+| Activity signals | 5 minutes |
+| Commanded targets / flow setpoint | No age expiry while available |
+
+The integration updates on source state changes and checks expiry every 30 seconds.
+Identical repeated reports count as fresh. An unchanged reading is published again at most
+every five minutes, so `source_reported_at` can be that much behind; a source that goes
+silent still shows `stale` at once. Sources need periodic reporting to remain
+known under these limits; HA report time does not prove a new physical measurement.
+Climate attributes share the climate entity's report timestamp, so individual
+attribute freshness cannot be established independently.
+
+Download diagnostics returns quality/count information without room names, entity
+IDs or temperature history. Source provenance remains visible locally on sensors.
+
+## Renamed entities
 
 Home Assistant keeps an entity's registry identity when its entity ID is
 renamed, but configuration entries still contain the old ID. HHO listens for
 the `entity_registry_updated` event and carries an exact rename through the
 configured source fields in each HHO entry.
 
-The update covers the observation mappings (system sources, room climate and
-sensor mappings, and the boiler decision sensor), imported control mappings in
-the hub, each room, and the boiler, and discovered `mqtt_sources` bindings.
+Every options section that holds entity IDs is covered: the observation mappings, the house,
+boiler and room controls, MQTT telemetry bindings, advisor profiles, gateways, energy meters,
+the scorecard's globe, the away setback's people and zones, both hot water sections, the
+boiler aids and the pre-heat predictor. A renamed energy meter keeps its stored readings.
+A test fails when a new option holds an entity that is not covered.
+
 Disabled entries are updated too while the listener is registered in this HA process. Renames that occur before HHO has ever been set up in that process are not replayed.
 The update is idempotent: only an actual old-to-new registry rename changes an
 entry, and an already-updated entry is left alone.
 
 The rewrite follows explicit entity fields. It changes exact entity ID values
 and list members only; names, free text, templates, MQTT topics and fields,
-controller seeds, stored history, modes and settings are preserved. A changed source signature may start a new analytics era under the existing history policy; old samples are not rewritten. The imported
+controller seeds, stored history, modes and settings are preserved. Historical analytics starts a new era when its configuration changes, and a rename is such a change; old samples are not rewritten. The imported
 `control.observer_before` snapshot is intentionally excluded because it is the
 rollback copy of the old observer configuration.
 
 Survey YAML remains read-only. Entity IDs written directly in survey files are
 not migrated by this listener; review those files separately if a survey
 consumer uses such a reference.
-
-The integration calls `async_register_source_identity(hass)` from its setup path. The helper is process-wide and safely reuses the existing
-listener if setup is called again.

@@ -1,6 +1,8 @@
 """Journal API contract, bounds, privacy, persistence and failure isolation."""
 
 import asyncio
+import threading
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -29,7 +31,13 @@ STORE = "custom_components.home_heating_optimisation.journal.store.Store"
 
 
 def key(entry):
+    """The single file used up to 0.40."""
     return f"{DOMAIN}.{entry.entry_id}.journal"
+
+
+def saved_ids(store):
+    """What is in the daily files, by reading them again."""
+    return [e["id"] for e in store._read()]
 
 
 async def test_record_returns_versioned_event_with_default_provenance(hass, config, sources):
@@ -106,55 +114,61 @@ async def test_events_accept_datetime_epoch_and_iso_bounds(hass, config, sources
         journal.events(since="not a time")
 
 
-async def test_event_recorded_during_in_flight_save_is_persisted(hass, hass_storage):
-    """A record that lands while HA is writing must leave the store dirty for the next save."""
+async def test_event_recorded_during_in_flight_save_is_persisted(hass):
+    """A record that lands during a write must leave the store dirty for the next save."""
     store = JournalStore(hass, "test")
-    gate = asyncio.Event()
-    written = []
+    gate = threading.Event()
+    write = store._write
 
-    async def slow_save(data):
-        written.append(data)
-        await gate.wait()
+    def slow_write(*args):
+        gate.wait(5)
+        write(*args)
 
     def event(name):
-        return {"id": name, "time": dt_util.utcnow().timestamp(), "kind": "decision"}
+        return {**EVENT, "id": name, "time": dt_util.utcnow().timestamp()}
 
     store.append(event("first"))
-    with patch.object(store.backend, "async_save", side_effect=slow_save):
+    with patch.object(store, "_write", side_effect=slow_write):
         task = hass.async_create_task(store.save())
         await asyncio.sleep(0)
-        assert written and [e["id"] for e in written[0]["events"]] == ["first"]
         store.append(event("second"))
         gate.set()
         await task
+    assert saved_ids(store) == ["first"]
     assert store.dirty is True, "late event must not be marked as saved"
     await store.save()
-    saved = hass_storage[f"{DOMAIN}.test.journal"]["data"]["events"]
-    assert [e["id"] for e in saved] == ["first", "second"]
+    assert saved_ids(store) == ["first", "second"]
     assert store.dirty is False
 
 
-async def test_journal_reschedules_save_for_events_recorded_mid_write(
-    hass, config, sources, hass_storage
-):
+async def test_old_files_that_cannot_be_deleted_do_not_repeat_the_new_events(hass):
+    store = JournalStore(hass, "test")
+    store.append({**EVENT, "id": "one", "time": dt_util.utcnow().timestamp()})
+    with patch.object(store.segments, "clean", side_effect=PermissionError):
+        await store.save()
+    assert store.status == "ready" and store.dirty is False
+    await store.save()
+    stored = [e for s in ("routine", "rare") for e in store.segments.read(s, lambda e: None)[0]]
+    assert len(stored) == 1
+
+
+async def test_journal_reschedules_save_for_events_recorded_mid_write(hass, config, sources):
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal
     journal.record("decision", data={"which": "first"})
-    real_save = journal.store.backend.async_save
     late = []
 
-    async def record_while_saving(data):
-        await real_save(data)
+    async def record_while_saving(_index):
         late.append(journal.record("decision", data={"which": "late"}))
 
-    with patch.object(journal.store.backend, "async_save", side_effect=record_while_saving):
+    journal.store._saved_index = None
+    with patch.object(journal.store.index_store, "async_save", side_effect=record_while_saving):
         await journal.flush()
-    saved = {e["id"] for e in hass_storage[key(entry)]["data"]["events"]}
-    assert late[0]["id"] not in saved and journal.store.dirty
+    assert late[0]["id"] not in saved_ids(journal.store) and journal.store.dirty
     assert journal._save_cancel is not None, "debounced save must be rescheduled"
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SAVE_DELAY_SECONDS + 1))
     await hass.async_block_till_done()
-    assert late[0]["id"] in {e["id"] for e in hass_storage[key(entry)]["data"]["events"]}
+    assert late[0]["id"] in saved_ids(journal.store)
     assert not journal.store.dirty
 
 
@@ -164,13 +178,13 @@ async def test_debounced_save_persists_and_reload_is_idempotent(
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal
     event = journal.record("decision", room_id="study", data={"reason": "r"})
-    assert key(entry) not in hass_storage  # not written synchronously
+    assert event["id"] not in saved_ids(journal.store)  # not written synchronously
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SAVE_DELAY_SECONDS + 1))
     await hass.async_block_till_done()
-    saved = hass_storage[key(entry)]["data"]
-    assert saved["schema"] == SCHEMA_VERSION
-    assert event["id"] in {e["id"] for e in saved["events"]}
-    count = len(saved["events"])
+    saved = saved_ids(journal.store)
+    assert event["id"] in saved
+    assert key(entry) not in hass_storage  # the old single file is never written
+    count = len(saved)
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert journal.closed and journal.record("decision") is None
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -182,13 +196,13 @@ async def test_debounced_save_persists_and_reload_is_idempotent(
     assert len(restored.store.events) >= count
 
 
-async def test_unload_flushes_unsaved_events(hass, config, sources, hass_storage):
+async def test_unload_flushes_unsaved_events(hass, config, sources):
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal
     event = journal.record("handover", scope="system", origin="service")
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert event["id"] in {e["id"] for e in hass_storage[key(entry)]["data"]["events"]}
+    assert event["id"] in saved_ids(journal.store)
 
 
 async def test_corrupt_store_is_preserved_and_journal_becomes_read_only(
@@ -209,24 +223,123 @@ async def test_corrupt_store_is_preserved_and_journal_becomes_read_only(
     )
 
 
+EVENT = {
+    "schema": SCHEMA_VERSION,
+    "id": "a" * 32,
+    "time": 0.0,
+    "kind": "decision",
+    "room_id": None,
+    "scope": "system",
+    "origin": "controller",
+    "data": {"outcome": "unknown"},
+    "provenance": {},
+}
+
+
+def rows(kind, times):
+    return [{**EVENT, "id": f"{kind}-{t}", "kind": kind, "time": t} for t in times]
+
+
+def single_file(hass_storage, events, name="test"):
+    """The journal as 0.40 and before left it."""
+    data = {"schema": SCHEMA_VERSION, "events": events, "truncated": False}
+    hass_storage[f"{DOMAIN}.{name}.journal"] = {
+        "version": 1,
+        "key": f"{DOMAIN}.{name}.journal",
+        "data": data,
+    }
+    return data
+
+
+async def test_the_old_file_is_taken_in_once_and_left_as_it_was(hass, hass_storage, monkeypatch):
+    now = dt_util.utcnow().timestamp()
+    events = rows("preheat", [now - 5 * 86400, now - 60]) + rows("decision", [now - 30])
+    before = deepcopy(single_file(hass_storage, events))
+    store = JournalStore(hass, "test")
+    await store.load()
+    assert store.events == sorted(events, key=lambda e: e["time"]) and store.dirty
+    await store.save()
+    again = JournalStore(hass, "test")
+    with patch.object(again.backend, "async_load") as load:
+        await again.load()
+    load.assert_not_called()  # unchanged since, so not read again
+    assert again.events == store.events and not again.dirty
+    assert hass_storage[f"{DOMAIN}.test.journal"]["data"] == before
+    # Back on 0.40 for a while: what it recorded is taken in too, once each.
+    single_file(hass_storage, events + rows("manual_override", [now - 10]))
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.journal.store.file_stamp", lambda path: [1, 2]
+    )
+    back = JournalStore(hass, "test")
+    await back.load()
+    assert len(back.events) == 4 and [e["kind"] for e in back.pending] == ["manual_override"]
+
+
+async def test_a_save_adds_only_what_is_new(hass):
+    store = JournalStore(hass, "test")
+    now = dt_util.utcnow().timestamp()
+    for event in rows("decision", [now - 100 + i for i in range(100)]):
+        store.append(event)
+    await store.save()
+    [file] = store.segments.directory.iterdir()
+    size = file.stat().st_size
+    store.append(rows("decision", [now + 1])[0])
+    await store.save()
+    assert 0 < file.stat().st_size - size < 400
+
+
+async def test_a_damaged_file_costs_only_the_damaged_part(hass):
+    store = JournalStore(hass, "test")
+    now = dt_util.utcnow().timestamp()
+    for i, event in enumerate(rows("decision", [now, now + 1, now + 2])):
+        store.append(event)
+        await store.save()
+        if i == 1:
+            # Cut short by a crash in the middle of a write.
+            [file] = store.segments.directory.iterdir()
+            file.write_bytes(file.read_bytes()[:-20])
+    again = JournalStore(hass, "test")
+    await again.load()
+    assert again.status == "ready"
+    assert [e["time"] for e in again.events] == [now, now + 2]
+
+
+async def test_routine_traffic_never_pushes_out_the_rarer_kinds(hass, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.journal.store.CAPS", {"routine": 5, "rare": 3}
+    )
+    store = JournalStore(hass, "test")
+    now = dt_util.utcnow().timestamp()
+    for event in rows("preheat", [now - 20 * 86400, now - 86400]) + rows(
+        "decision", [now - 40 + i for i in range(20)]
+    ):
+        store.append(event)
+    store.prune(now)
+    kinds = [e["kind"] for e in store.events]
+    assert kinds == ["preheat"] * 2 + ["decision"] * 5 and store.truncated
+    assert store.events[-1]["time"] == now - 21  # the newest are the ones kept
+
+
+async def test_files_past_retention_are_deleted(hass, freezer):
+    store = JournalStore(hass, "test")
+    start = dt_util.utcnow().timestamp()
+    for event in rows("preheat", [start]) + rows("decision", [start]):
+        store.append(event)
+    await store.save()
+    assert len(list(store.segments.directory.iterdir())) == 2
+    freezer.tick(timedelta(days=32))
+    now = dt_util.utcnow().timestamp()
+    store.append(rows("preheat", [now])[0])
+    store.prune(now)
+    await store.save()
+    [file] = store.segments.directory.iterdir()
+    assert file.name.startswith("rare-") and [e["time"] for e in store._read()] == [now]
+
+
 async def test_unknown_historical_kind_is_preserved_on_load(hass, hass_storage):
     store = JournalStore(hass, "test")
-    old = {
-        "schema": SCHEMA_VERSION,
-        "id": "a" * 32,
-        "time": dt_util.utcnow().timestamp(),
-        "kind": "retired_kind",
-        "room_id": None,
-        "scope": "system",
-        "origin": "controller",
-        "data": {"outcome": "unknown"},
-        "provenance": {},
-    }
-    hass_storage[f"{DOMAIN}.test.journal"] = {
-        "version": 1,
-        "key": f"{DOMAIN}.test.journal",
-        "data": {"schema": SCHEMA_VERSION, "events": [old], "truncated": False},
-    }
+    old = {**EVENT, "time": dt_util.utcnow().timestamp(), "kind": "retired_kind"}
+    single_file(hass_storage, [old])
     await store.load()
     assert store.status == "ready" and store.events == [old]
 
@@ -235,7 +348,7 @@ async def test_save_failure_is_reported_and_keeps_events(hass, config, sources):
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal
     journal.record("decision")
-    with patch.object(journal.store.backend, "async_save", side_effect=OSError("disk full")):
+    with patch.object(journal.store.segments, "append", side_effect=OSError("disk full")):
         await journal.flush()
     assert journal.status == "save_failed"
     assert journal.store.events
@@ -244,9 +357,7 @@ async def test_save_failure_is_reported_and_keeps_events(hass, config, sources):
     assert journal.status == "ready"
 
 
-async def test_persistent_save_failure_backs_off_and_stops_retrying(
-    hass, config, sources, hass_storage
-):
+async def test_persistent_save_failure_backs_off_and_stops_retrying(hass, config, sources):
     entry = await setup(hass, config)
     journal = entry.runtime_data.journal
     delays = []
@@ -259,7 +370,7 @@ async def test_persistent_save_failure_backs_off_and_stops_retrying(
 
     with (
         patch(module, side_effect=call_later),
-        patch.object(journal.store.backend, "async_save", side_effect=OSError("disk full")),
+        patch.object(journal.store.segments, "append", side_effect=OSError("disk full")),
     ):
         first = journal.record("decision", data={"which": "first"})
         assert delays == [SAVE_DELAY_SECONDS]
@@ -280,7 +391,7 @@ async def test_persistent_save_failure_backs_off_and_stops_retrying(
     assert delays[-1] == SAVE_DELAY_SECONDS and journal._save_cancel is not None
     await journal.flush()
     assert journal.status == "ready" and journal._save_failures == 0
-    saved = {e["id"] for e in hass_storage[key(entry)]["data"]["events"]}
+    saved = set(saved_ids(journal.store))
     assert {first["id"], second["id"]} <= saved
     assert not journal.store.dirty
 

@@ -70,7 +70,7 @@ def test_above_goal_a_single_low_does_not_start_a_push():
         assert push(trend, minute, temp) == 0
 
 
-@pytest.mark.parametrize("change", [{"source": "other"}, {"goal": 20.1}, {"minute": 27}])
+@pytest.mark.parametrize("change", [{"source": "other"}, {"goal": 19.85}, {"minute": 27}])
 def test_a_new_sensor_goal_or_gap_restarts_observation(change):
     trend = CoolingTrend()
     for m in range(20):
@@ -99,9 +99,11 @@ def test_ineligible_cycle_discards_the_trend(block):
     room = OTCoordinator.__new__(OTCoordinator)
     room._cooling = CoolingTrend()
     room.predictive_maintenance_enabled = True
+    room.predictive_braking_enabled = True
     room._overdrive = OverdriveState()
     room._overdrive_settings = lambda: {"catchup_overdrive_k": 1}
     room._tunables = {}
+    room._config = {"occupancy_sensor": "binary_sensor.study"}
     for m in range(22):
         now = T0 + timedelta(minutes=m)
         d = OTCoordinatorData(
@@ -183,3 +185,30 @@ async def test_compensation_trial_uses_the_persistent_room_number(  # noqa: F811
             room.data.offset_physical * value, abs=0.001
         )
         assert room.data.schedule_setpoint == 20
+
+
+async def test_braking_without_maintenance(hass, controlled, sources, freezer):  # noqa: F811
+    hass.states.async_set("climate.study", "auto", {"current_temperature": 20, "temperature": 20})
+    _, controls, calls = await start(hass, controlled)
+    await handover(controls)
+    await controls.set_mode("study", "active")
+    room = controls.rooms["study"]
+    room._away_setback = lambda now: (0, "home")
+    room._overdrive_settings = lambda: {"catchup_overdrive_k": 1}
+    switch = SWITCH.replace("maintenance", "braking")
+    assert hass.states.get(switch).state == "off"
+    await hass.services.async_call("switch", "turn_on", {"entity_id": switch}, blocking=True)
+    assert controls.settings.get("flags")["study:predictive_braking_enabled"]
+    goal = room.data.air_setpoint
+    for m in range(21):
+        freezer.tick(timedelta(minutes=1))
+        hass.states.async_set(
+            "sensor.air", round(goal - (20 - m) * 0.03, 2), {"unit_of_measurement": "°C"}
+        )
+        await room.async_refresh()
+    assert room.data.brake_cap_k == -0.3
+    assert "predictive braking" in room.data.reason
+    assert [d for kind, d in calls if kind == "ramses"][-1]["setpoint"] == pytest.approx(goal - 0.3)
+    assert room._store.get("overdrive")["value"] >= 0
+    await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+    assert room.data.brake_cap_k is None

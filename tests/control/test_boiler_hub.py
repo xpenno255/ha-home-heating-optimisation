@@ -106,24 +106,6 @@ def test_return_freshness_falls_back_to_now_when_no_last_reported():
     assert value == 55.0 and fresh
 
 
-def test_ignitions_since_none_counts_whole_window():
-    hub = BoilerFlowHub()
-    now = T0
-    hub.record_ignition(now)
-    hub.record_ignition(now + timedelta(minutes=1))
-    assert hub.ignitions_since(None, now + timedelta(minutes=2)) == 2
-
-
-def test_ignitions_since_only_counts_after_intervention():
-    hub = BoilerFlowHub()
-    now = T0
-    hub.record_ignition(now)  # before intervention
-    intervention_at = now + timedelta(minutes=1)
-    hub.record_ignition(now + timedelta(minutes=2))  # after intervention
-    hub.record_ignition(now + timedelta(minutes=3))  # after intervention
-    assert hub.ignitions_since(intervention_at, now + timedelta(minutes=4)) == 2
-
-
 def test_write_memory_round_trip():
     hub = BoilerFlowHub()
     assert hub.write_memory().last_written_setpoint is None

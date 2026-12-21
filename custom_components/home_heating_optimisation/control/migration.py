@@ -231,19 +231,20 @@ async def handover(controls):
             or controls.boiler.override == "auto"
         ):
             raise ServiceValidationError("Return consolidated controls to shadow before handover")
-        legacy_entries = [
-            controls.hass.config_entries.async_get_entry(ident)
-            for ident in controls.config["legacy_entries"]
-        ]
-        if any(e is None for e in legacy_entries):
-            raise ServiceValidationError("A legacy entry was removed; review ownership")
-        expected = controls.config.get("source_hash")
+        # An entry the owner has since deleted cannot write anything: it counts as retired.
+        # Any other legacy controller that is still enabled is caught by conflicts() below.
+        present, removed = [], []
+        for ident in controls.config["legacy_entries"]:
+            found = controls.hass.config_entries.async_get_entry(ident)
+            (removed if found is None else present).append(found or ident)
+        # The import fingerprint covers every entry, so it can only be checked with all of them.
+        expected = None if removed else controls.config.get("source_hash")
         current = hashlib.sha256(
-            json.dumps([configuration(e) for e in legacy_entries], sort_keys=True).encode()
+            json.dumps([configuration(e) for e in present], sort_keys=True).encode()
         ).hexdigest()
         if expected and current != expected:
             raise ServiceValidationError("Legacy configuration changed after import")
-        for e in legacy_entries:
+        for e in present:
             if e.state is ConfigEntryState.LOADED:
                 c = e.runtime_data
                 if getattr(c, "mode", None) == "active" or getattr(c, "override", None) == "auto":
@@ -252,7 +253,7 @@ async def handover(controls):
         await controls.settings.async_save()
         disabled = list(controls.settings.get("disabled_legacy", []))
         try:
-            for ident in controls.config["legacy_entries"]:
+            for ident in [e.entry_id for e in present]:
                 entry = controls.hass.config_entries.async_get_entry(ident)
                 if entry is None or entry.domain not in LEGACY:
                     raise ServiceValidationError("Legacy configuration changed; review ownership")
@@ -294,10 +295,15 @@ async def handover(controls):
                 "outcome": "handover_complete_shadow",
                 "ownership": "ready",
                 "disabled_entry_count": len(disabled),
+                "removed_entry_count": len(removed),
             },
             origin="service",
         )
-        return {"status": "handover_complete_shadow", "disabled_entries": disabled}
+        return {
+            "status": "handover_complete_shadow",
+            "disabled_entries": disabled,
+            "removed_entries": removed,
+        }
 
 
 async def rollback(controls):
@@ -310,9 +316,14 @@ async def rollback(controls):
         for c in controls.rooms.values():
             c.mode = "shadow"
         await controls.refresh()
+        restored, removed = 0, []
         for ident in controls.settings.get("disabled_legacy", []):
             entry = controls.hass.config_entries.async_get_entry(ident)
-            if entry and entry.disabled_by is not None:
+            if entry is None:
+                removed.append(ident)
+                continue
+            restored += 1
+            if entry.disabled_by is not None:
                 await controls.hass.config_entries.async_set_disabled_by(ident, None)
         controls.settings.set("ownership", "unclaimed")
         await controls.settings.async_save()
@@ -323,8 +334,13 @@ async def rollback(controls):
             {
                 "outcome": "legacy_restored_consolidated_shadow",
                 "ownership": "unclaimed",
-                "restored_entry_count": len(controls.settings.get("disabled_legacy", [])),
+                "restored_entry_count": restored,
+                "removed_entry_count": len(removed),
             },
             origin="service",
         )
-        return {"status": "legacy_restored_consolidated_shadow"}
+        return {
+            "status": "legacy_restored_consolidated_shadow",
+            "restored_entry_count": restored,
+            "removed_entries": removed,
+        }

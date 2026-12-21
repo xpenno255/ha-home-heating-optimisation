@@ -25,3 +25,16 @@ dist/
 # Private evaluation material
 private/
 local-data/
+
+# Local tools, notes and drafts kept beside the code
+AGENTS.md
+.ignore
+.mcp.json
+.playwright-mcp/
+.worktreeinclude
+graft/
+heating-system-handoff.md
+orca.yaml
+*.xlsx
+docs/upstream/ramses-cc-1241-comment*.md
+docs/upstream/ramses-cc-service-hang-issue.md

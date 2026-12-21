@@ -121,6 +121,10 @@ class PolicyInputs:
     # zone target is then never held back by the write step: holding it leaves Evohome
     # aiming low, so the room has to sag further before the push arrives.
     room_wants_heat: bool = False
+    # A setpoint of ours the zone may be holding although we cannot tell: its command ended
+    # in a timeout, or was never seen to arrive. It is ours, not a hand's, and whatever is
+    # wanted now is sent again rather than assumed to be in force.
+    unconfirmed_setpoint: float | None = None
     params: PolicyParams = field(default_factory=PolicyParams)
     # Why the integration is stood down (the Evohome controller is in away or off), or None.
     passive_reason: str | None = None
@@ -153,6 +157,12 @@ def _override_expiring(m: OverrideMemory, now: datetime, p: PolicyParams) -> boo
     return remaining <= timedelta(minutes=p.refresh_before_expiry_minutes)
 
 
+def _at_unconfirmed(inp: PolicyInputs) -> bool:
+    """True when the zone reports a setpoint of ours whose command was never confirmed."""
+    cur, value = inp.zone.current_setpoint, inp.unconfirmed_setpoint
+    return None not in (cur, value) and abs(cur - value) < inp.params.step / 2 + 1e-6
+
+
 def _release_or_none(
     state: State, reason: str, inp: PolicyInputs, memory: OverrideMemory | None = None
 ) -> Decision:
@@ -168,11 +178,13 @@ def _release_or_none(
     it defaults to the inputs' memory for branches that run before any update.
     """
     m = memory if memory is not None else inp.memory
+    cleared = replace(m, last_written_setpoint=None, last_written_at=None)
+    if _at_unconfirmed(inp) and not _hold_standing(m, inp.now):
+        return Decision(state, Action.RELEASE, None, reason + "; releasing held override", cleared)
     if not _holding_override(m, inp.now, inp.params):
         return Decision(state, Action.NONE, None, reason, m)
     cur = inp.zone.current_setpoint
     tol = inp.params.step / 2 + 1e-6
-    cleared = replace(m, last_written_setpoint=None, last_written_at=None)
     if (
         cur is not None
         and m.last_written_setpoint is not None
@@ -257,7 +269,8 @@ def _manual_override(inp: PolicyInputs) -> bool:
     matches_schedule = (
         z.schedule_setpoint is not None and abs(z.current_setpoint - z.schedule_setpoint) < tol
     )
-    if matches_ours or matches_recent or matches_schedule:
+    matches_unconfirmed = not hold_standing and _at_unconfirmed(inp)
+    if matches_ours or matches_recent or matches_schedule or matches_unconfirmed:
         return False
     # Around a switchpoint the cloud schedule source lags the zone by minutes: a zone already
     # sitting at the next switchpoint's value is following its schedule, not a hand. Before the
@@ -289,7 +302,7 @@ def _manual_override(inp: PolicyInputs) -> bool:
 
 def _write_needed(target: float, m: OverrideMemory, inp: PolicyInputs) -> bool:
     p = inp.params
-    if inp.retry_reverted_command:
+    if inp.retry_reverted_command or inp.unconfirmed_setpoint is not None:
         return True
     if m.last_written_setpoint is None:
         return True
@@ -330,6 +343,8 @@ def _write(
         target = bounded
     if inp.retry_reverted_command:
         reason += "; retrying command after prior state returned"
+    elif inp.unconfirmed_setpoint is not None:
+        reason += "; sending again, the last command was not confirmed"
     if not _write_needed(target, m, inp):
         held_back = abs(target - m.last_written_setpoint) >= p.step - 1e-6
         note = (
@@ -392,7 +407,7 @@ def decide(inp: PolicyInputs) -> Decision:
             inp.memory.last_written_setpoint is not None
             and _holding_override(inp.memory, inp.now, p)
             and abs(cur - inp.memory.last_written_setpoint) < tol
-        )
+        ) or _at_unconfirmed(inp)
         if not echo_of_ours:
             return _release_or_none(
                 State.OFF, f"zone setpoint {cur} at off floor; leaving alone", inp, m

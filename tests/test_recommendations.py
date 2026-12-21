@@ -351,6 +351,19 @@ async def test_energy_context_uses_the_real_comparability_contract(hass, config,
     assert a.recommendations.assess(rec)["unknown"] == ["energy"]
 
 
+async def test_sensor_updates_do_not_copy_the_whole_history(hass, config, sources):
+    a, _ = await stored(hass, config)
+    for rec in a.recommendations.data["recommendations"]:
+        await a.recommendations.decide(rec["id"], "accepted")
+        await a.recommendations.mark_applied(rec["id"])
+    analytics = a.heating.analytics
+    rec = a.recommendations.data["recommendations"][1]
+    expected = analytics.report()["analysis"]["zone_stats"]["study"]["coverage"]
+    with patch.object(analytics, "report", side_effect=AssertionError("copied")):
+        assert a.recommendations.coverage(rec) == expected
+        a.recommendations.quality()
+
+
 async def test_evaluation_note_is_private_by_default(hass, config, sources):
     a, report = await stored(hass, config)
     rec_id = a.recommendations.data["recommendations"][0]["id"]

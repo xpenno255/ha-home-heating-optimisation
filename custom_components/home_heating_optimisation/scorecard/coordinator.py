@@ -12,6 +12,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from ..energy.meter import meter_specs, to_kwh
+from ..segments import file_stamp
+from ..stopping import async_listen_stop
 from .core import (
     ARRIVAL_STEP_K,
     BASE_C,
@@ -40,6 +42,7 @@ from .core import (
     note_arrival,
     progress_arrivals,
     restore_day,
+    with_expected_gas,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -52,7 +55,11 @@ SENSOR_DAYS = 14
 class Scorecard:
     def __init__(self, hass, entry, heating):
         self.hass, self.entry, self.heating = hass, entry, heating
-        self.store = Store(hass, SCHEMA, f"home_heating_optimisation.{entry.entry_id}.scorecard")
+        name = f"home_heating_optimisation.{entry.entry_id}.scorecard"
+        # The finished days, written when there is a new one and at shutdown; the day under way
+        # is small and has its own file, so saving it often costs little.
+        self.store = Store(hass, SCHEMA, name)
+        self.current_store = Store(hass, SCHEMA, f"{name}_current")
         self.days: list[dict] = []
         self.current: dict | None = None
         self.meter: dict | None = None  # last fuel reading: {"kwh", "at"}
@@ -63,6 +70,8 @@ class Scorecard:
         self._unsub = None
         self._samples = 0
         self._failed = False
+        self._days_unsaved = False  # a finished day is not yet known to be on disk
+        self._unsub_stop = None
         specs = [s for s in meter_specs(heating.config) if s["kind"] == "fuel_input"]
         self.meter_spec = specs[0] if specs else None
         # The supplier's meter, when one is configured: slow, but it is what is billed.
@@ -81,36 +90,60 @@ class Scorecard:
             days = data.get("days")
             if isinstance(days, list):
                 self.days = [d for d in days if isinstance(d, dict) and d.get("date")]
-            self.current = restore_day(data.get("current"))
-            meter = data.get("meter")
-            if isinstance(meter, dict) and "kwh" in meter and "at" in meter:
-                self.meter = meter
-            billing = data.get("billing")
-            if isinstance(billing, dict) and all(k in billing for k in ("kwh", "changed", "seen")):
-                self.billing = billing
+            self._take_current(data)
+        try:
+            data = await self.current_store.async_load()
+        except Exception:  # noqa: BLE001 - costs at most the hours since the last full save
+            LOGGER.warning("Today's scorecard could not be read", exc_info=True)
+            data = None
+        if isinstance(data, dict):
+            self._take_current(data)
         self.status = "ready"
+
+    def _take_current(self, data):
+        """Take the day under way from a stored document, unless a later one was read already."""
+        current = restore_day(data.get("current"))
+        if self.current is not None and (
+            current is None
+            or (current["date"], current["minutes"])
+            <= (self.current["date"], self.current["minutes"])
+        ):
+            return
+        self.current = current
+        meter, billing = data.get("meter"), data.get("billing")
+        if isinstance(meter, dict) and "kwh" in meter and "at" in meter:
+            self.meter = meter
+        if isinstance(billing, dict) and all(k in billing for k in ("kwh", "changed", "seen")):
+            self.billing = billing
 
     def start(self):
         self._unsub = async_track_time_interval(
             self.hass, self.sample, timedelta(seconds=SAMPLE_SECONDS)
         )
+        self._unsub_stop = async_listen_stop(self.hass, self.stop)
 
-    async def stop(self):
+    async def stop(self, _event=None):
+        if self._unsub_stop:
+            self._unsub_stop()
+            self._unsub_stop = None
         if self._unsub:
             self._unsub()
             self._unsub = None
         await self._save()
 
-    async def _save(self):
+    async def _save(self, full=True):
+        data = {"current": self.current, "meter": self.meter, "billing": self.billing}
         try:
-            await self.store.async_save(
-                {
-                    "days": self.days,
-                    "current": self.current,
-                    "meter": self.meter,
-                    "billing": self.billing,
-                }
-            )
+            if full or self._days_unsaved:
+                self._days_unsaved = True
+                run = self.hass.async_add_executor_job
+                before = await run(file_stamp, self.store.path)
+                await self.store.async_save({"days": self.days, **data})
+                # Store only logs a failed write: look for the new file, else try again next time.
+                self._days_unsaved = await run(file_stamp, self.store.path) == before
+            else:
+                await self.current_store.async_save(data)
+            self.status = "ready"
         except Exception:  # noqa: BLE001 - evidence only
             self.status = "save_failed"
             LOGGER.warning("Daily scorecard could not be saved")
@@ -121,7 +154,7 @@ class Scorecard:
             rolled = self._sample(dt_util.utcnow())
             self._samples += 1
             if rolled or self._samples % SAVE_EVERY_SAMPLES == 0:
-                await self._save()
+                await self._save(full=rolled)
                 for listener in list(self.listeners):
                     listener()
             self._failed = False
@@ -137,6 +170,11 @@ class Scorecard:
         end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
         return start.timestamp(), end.timestamp()
 
+    def _finalise(self, day, now):
+        start, end = self._bounds(day["date"])
+        passed = (min(now.timestamp(), end) - start) / 60
+        return finalise(day, self._burner(day["date"]), passed)
+
     def _burner(self, date: str):
         boiler = getattr(self.heating.controls, "boiler", None)
         if boiler is None:
@@ -148,7 +186,7 @@ class Scorecard:
         date = dt_util.as_local(now).date().isoformat()
         rolled = False
         if self.current is not None and self.current["date"] != date:
-            row = finalise(self.current, self._burner(self.current["date"]))
+            row = self._finalise(self.current, now)
             self.days = [d for d in self.days if d["date"] != row["date"]]
             self.days = sorted([*self.days, row], key=lambda d: d["date"])[-MAX_DAYS:]
             self.current, rolled = None, True
@@ -311,10 +349,13 @@ class Scorecard:
             except TypeError, ValueError:
                 silence = since = None
             # After a long silence the jump covers time nobody watched: leave it out.
+            delta = None
             if silence is not None and silence <= METER_MAX_SILENCE_MINUTES:
                 delta = gas_delta(last["kwh"], kwh, since)
-                if delta is not None:
-                    add_meter_gas(day, delta)
+            if delta is not None:
+                add_meter_gas(day, delta)
+            else:
+                day["meter_missed"] = True
             last = {"kwh": kwh, "changed": changed}
         self.billing = {**last, "seen": now.isoformat()}
         return True
@@ -351,10 +392,10 @@ class Scorecard:
     def today(self):
         if self.current is None:
             return None
-        return finalise(self.current, self._burner(self.current["date"]))
+        return self._finalise(self.current, dt_util.utcnow())
 
     def latest(self):
-        return self.days[-1] if self.days else None
+        return with_expected_gas(self.days[-1], self.days) if self.days else None
 
     def report(self, days=30):
         return {
@@ -367,6 +408,12 @@ class Scorecard:
                 "room is in normal control",
                 "gas": "billing meter for the amount when it covered the day, else the boiler "
                 "counter; the boiler counter always gives the heating / hot water split",
+                "comfort_not_short": "share of that time no more than the on-target band below "
+                "the target",
+                "comfort_over": "share of it more than the band above the target",
+                "gas_expected_kwh": "heating gas this house would have used on a day with these "
+                "degree-days, from a straight line through its own days in the six weeks "
+                "before; wind, sun and visitors are not in it. gas_fit says what it rests on",
                 "boiler_counter": spec["entity"] if (spec := self.meter_spec) else None,
                 "billing_meter": self.billing_entity,
                 "globe": self.globe_entity,
@@ -377,9 +424,10 @@ class Scorecard:
                 "ends an open attempt without crediting a recovery.",
             },
             "today": self.today(),
-            "days": self.days[-days:],
+            "days": [with_expected_gas(d, self.days) for d in self.days[-days:]],
         }
 
     def sensor_view(self):
-        compact = [{k: v for k, v in d.items() if k != "rooms"} for d in self.days[-SENSOR_DAYS:]]
+        recent = [with_expected_gas(d, self.days) for d in self.days[-SENSOR_DAYS:]]
+        compact = [{k: v for k, v in d.items() if k not in ("rooms", "gas_fit")} for d in recent]
         return {"today": self.today(), "days": compact}

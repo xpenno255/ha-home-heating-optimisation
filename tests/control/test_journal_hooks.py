@@ -286,7 +286,7 @@ async def test_journal_failure_does_not_stop_control(hass, controlled, sources):
         calls.clear()
         await c.refresh()
     assert any(kind == "number" for kind, _ in calls)
-    with patch.object(journal.store.backend, "async_save", side_effect=OSError("disk full")):
+    with patch.object(journal.store.segments, "append", side_effect=OSError("disk full")):
         await journal.flush()
     assert journal.status == "save_failed"
     calls.clear()

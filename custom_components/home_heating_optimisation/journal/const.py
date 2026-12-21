@@ -2,7 +2,11 @@
 
 SCHEMA_VERSION = 1
 STORE_NAME = "journal"
-MAX_EVENTS = 32_000
+# Everyday controller traffic has its own cap, so that however much of it there is the rarer
+# kinds (pre-heats, overrides, hot water and the like) keep their full thirty days.
+ROUTINE_KINDS = ("decision", "readback", "command_requested", "command_sent", "command_result")
+MAX_EVENTS = 32_000  # routine kinds
+MAX_RARE_EVENTS = 12_000  # all the others together
 RETENTION_SECONDS = 30 * 86400
 SAVE_DELAY_SECONDS = 30
 # A failed save is retried with doubling delays from SAVE_DELAY_SECONDS up to this

@@ -196,6 +196,25 @@ async def test_budget_persists_failure_and_schedule_does_not_repeat(hass, config
         await a.run("investigation")
 
 
+async def test_evidence_that_is_too_large_is_tried_once_a_day(hass, config, sources, freezer):
+    a = await advisor(hass, config)
+    a.config.update(schedule_daily_summary=True, schedule_hour=9)
+    await hass.config.async_set_time_zone("UTC")
+    freezer.move_to("2026-09-16T09:05:00+00:00")
+    with (
+        patch(MODULE + ".build_evidence", side_effect=ValueError("evidence_too_large")) as build,
+        patch(MODULE + ".generate") as generate,
+    ):
+        for minutes in range(3):
+            a.schedule(dt_util.utcnow() + timedelta(minutes=minutes))
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert build.call_count == 1 and not generate.called
+        assert a.data["attempts"] == []  # no call was made, so none is counted
+        a.schedule(dt_util.utcnow() + timedelta(days=1))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert build.call_count == 2
+
+
 async def test_unload_cancels_inflight_call_and_blocks_overlap(hass, config, sources):
     a = await advisor(hass, config)
     started = asyncio.Event()

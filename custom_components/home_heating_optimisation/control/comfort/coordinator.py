@@ -20,10 +20,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
+from ...optimum.model import next_switchpoints
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     AFTERNOON_END,
@@ -127,6 +129,7 @@ from .core.overdrive import (
     with_hold,
 )
 from .core.policy import (
+    RECENT_WRITES_KEPT,
     Action,
     Decision,
     OverrideMemory,
@@ -137,7 +140,7 @@ from .core.policy import (
     decide,
 )
 from .core.sensor_match import gap_step, to_zone, zone_offset
-from .hub import OTHubData
+from .hub import SAVE_EVERY_S, OTHubData
 from .schedule_fetch import ScheduleFetcher
 from .store import OTStore
 
@@ -163,6 +166,20 @@ OVERDRIVE_RESTORE_MAX_K = 3.0
 # How long a missing room sensor freezes the overdrive before the thermostat's own
 # reading is accepted in its place.
 AIR_FALLBACK_HOLD = timedelta(minutes=30)
+# A sensor that has shown no sign of life for this long is quiet. It may only be sitting in
+# a steady room, so its reading is kept (until the sensor watch's own limit), but it teaches
+# the sensor gap nothing, and it is only written on while the thermostat bears it out.
+AIR_QUIET = timedelta(minutes=30)
+AIR_QUIET_TOLERANCE_K = 0.5
+# Longest step the sensor gap learns from at once, however long since the last one.
+GAP_MAX_STEP_H = 0.5
+# A cloud schedule still short of a switchpoint this long gone is not lagging but stuck.
+CLOUD_LAG_MAX = timedelta(hours=1)
+# The cooling and braking forecasts need a reading at least this often.
+FORECAST_MAX_INTERVAL = timedelta(minutes=5)
+# This many failed cycles in a row and the room is published as failed.
+CYCLE_FAILURES_MAX = 3
+STATE_FAILED = "failed"
 # After a start a room sensor may come back with an old cached reading (see _unheard_air).
 # Until it is heard from again it is checked against the thermostat's own reading; it is
 # taken on trust after this long, or at once when the two agree this closely.
@@ -297,11 +314,13 @@ class OTCoordinatorData:
     # The part of the overdrive that stays on when the room is on target.
     overdrive_hold_k: float = 0.0
     maintenance_push_k: float = 0.0
+    brake_cap_k: float | None = None
     cycle_shadow: dict | None = None
-    # Heat spreading: the lift worked out for this room, and whether it was applied
-    # ("active") or only reported ("shadow").
+    # Heat spreading: the lift worked out for this room, its mode ("active" or only
+    # reported, "shadow"), and whether it is what this cycle's target really carries.
     spread_k: float | None = None
     spread_mode: str = "off"
+    spread_applied: bool = False
     preheat_push_k: float = 0.0
     # Model
     mrt_steady_state: float | None = None
@@ -349,6 +368,9 @@ class OTCoordinatorData:
 class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
     """Coordinator for one room."""
 
+    # Whether the room is checked often enough for the cooling and braking forecasts.
+    _forecast_fits = True
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -379,7 +401,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             dict(config) if config is not None else {**entry.data, **entry.options}
         )
         self._state_reader = state_reader or hass.states.get
-        self._write_guard = write_guard or (lambda: False)
+        # ``(safe) -> str | None``: why the zone may not be written, or None. ``safe`` is a
+        # release or the open-window setback, which need no room reading to be right.
+        self._write_guard = write_guard or (lambda _safe: "no write guard")
         # ``(now) -> (mode, plan)``: the planner's pre-heat for this room (see Optimum.preheat).
         self._preheat_hint = preheat_hint or (lambda _now, _zone, _goal: ("off", None))
         # ``() -> K``: the pre-heat push while this room pre-heats behind its plan (else 0).
@@ -403,8 +427,10 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._air_sensor = ""
         self._air_standin_reason = ""
         self._air_heard_at: datetime | None = None
+        self._gap_evidence_at: datetime | None = None  # see _sensor_gap
         self._overdrive = self._restored_overdrive(store)
         self.predictive_maintenance_enabled = False
+        self.predictive_braking_enabled = False
         self._cooling = CoolingTrend()
         self._air_fallback_since: datetime | None = None
         # The room sensor's value when first seen after this start, and when that was;
@@ -447,6 +473,13 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._service_completed_at: datetime | None = None
         self._command_reverted = False
         self._reversion_retry_used = False
+        # A write whose service call failed or timed out, which may still have arrived.
+        self._attempted: tuple[float, datetime] | None = None
+        # The last command was already the one repeat a lost command gets.
+        self._lost_retry_used = False
+        self._block: str | None = None
+        self._cycle_failures = 0
+        self._saved_at: datetime | None = None
         self._pending_action: Action | None = None
         self._enabled: bool = True
         self._occupancy_enabled: bool = True
@@ -487,6 +520,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         interval = timedelta(
             minutes=float(self._config.get(CONF_RUN_INTERVAL, DEFAULT_RUN_INTERVAL))
         )
+        self._forecast_fits = interval <= FORECAST_MAX_INTERVAL
         super().__init__(
             hass, _LOGGER, config_entry=entry, name=f"OT {self.room_name}", update_interval=interval
         )
@@ -692,15 +726,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             return None, mode
         return round(min(k, SPREAD_MAX_K), 1), mode
 
-    def _away_now(self, d, now) -> tuple[float, str]:
-        """The away setback for this cycle: only inside the room's window, never negative."""
+    def _away_now(self, now) -> tuple[float, str]:
+        """The away setback right now, whatever the room's window; never negative."""
         try:
             k, status = self._away_setback(now)
             k = float(k)
         except Exception:  # noqa: BLE001 - the away tracker must never break the room cycle
             _LOGGER.debug("OT %s: away setback failed", self.room_name, exc_info=True)
             return 0.0, "off"
-        if not d.time_window_active or not math.isfinite(k) or k <= 0:
+        if not math.isfinite(k) or k <= 0:
             return 0.0, status
         return round(min(k, AWAY_SETBACK_MAX_K), 1), status
 
@@ -745,11 +779,12 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
     # Inputs
     # ------------------------------------------------------------------
 
-    def _schedule(self, now: datetime | None = None) -> ZoneState:
+    def _schedule(self, now: datetime | None = None, record: bool = True) -> ZoneState:
         """Scheduled target from the evohome cloud entity, else the ramses schedule attribute.
 
         `now` is the control cycle's clock: the switchpoint grace compares the recorded
-        change time against it, so both must come from the same reading."""
+        change time against it, so both must come from the same reading. Only the cycle
+        itself records what it saw; anyone else asking passes ``record=False``."""
         now = now or dt_util.utcnow()
         primary = self._config.get(CONF_PRIMARY_CLIMATE)
         backup = self._config.get(CONF_BACKUP_CLIMATE)
@@ -804,20 +839,32 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     backup,
                     list(st.attributes),
                 )
+        origin = self._schedule_source
         if sched is None:
-            sched = self._schedule_from_ramses(primary)
+            sched = self._schedule_from_ramses(primary, record)
             if sched is not None:
-                self._schedule_source = "ramses"
+                origin = "ramses"
+                nxt_at, nxt_sp = self._next_from_ramses(primary, now, record)
         else:
-            self._schedule_source = "evohome"
+            origin = "evohome"
             # Cloud lag: if the next switchpoint time has passed but evohome still reports the
             # previous period, the zone is already on the new value. Use it.
             if nxt_at is not None and nxt_sp is not None and now >= nxt_at:
                 sched = nxt_sp
-                self._schedule_source = "evohome (next switchpoint, cloud lagging)"
+                origin = "evohome (next switchpoint, cloud lagging)"
+                if now - nxt_at > CLOUD_LAG_MAX:
+                    # Not lag: the cloud entity is stuck, and more switchpoints may have
+                    # passed. The controller's own schedule knows; without it, keep this.
+                    radio = self._schedule_from_ramses(primary, record)
+                    if radio is not None:
+                        sched, origin = radio, "ramses (cloud schedule out of date)"
+                        # Its next switchpoint too, or the room would not take up a pre-heat.
+                        nxt_at, nxt_sp = self._next_from_ramses(primary, now, record)
+        if record:
+            self._schedule_source = origin
         # Track schedule value changes so the policy can excuse a zone briefly lagging a switchpoint.
         last = self._store.get("last_schedule_setpoint")
-        if sched is not None:
+        if sched is not None and record:
             if last is not None and abs(float(last) - sched) > 1e-6:
                 self._store.set("prev_schedule_setpoint", float(last))
                 self._store.set("schedule_changed_at", now.isoformat())
@@ -835,12 +882,12 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             schedule_changed_at=dt_util.as_utc(changed_at) if changed_at is not None else None,
         )
 
-    def _ramses_schedule(self, entity_id: str | None) -> list | None:
+    def _ramses_schedule(self, entity_id: str | None, record: bool = True) -> list | None:
         """Live ramses schedule if present (and cache it), else the cached copy from the store."""
         st = self._state(entity_id)
         schedule = st.attributes.get("schedule") if st and st.state not in UNAVAILABLE else None
         if isinstance(schedule, list) and schedule:
-            if self._store.get("ramses_schedule") != schedule:
+            if record and self._store.get("ramses_schedule") != schedule:
                 self._store.set("ramses_schedule", schedule)
                 self._store.set("ramses_schedule_saved_at", dt_util.utcnow().isoformat())
             return schedule
@@ -861,8 +908,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 lambda: self._ramses_schedule(entity_id) is not None,
             )
 
-    def _schedule_from_ramses(self, entity_id: str | None) -> float | None:
-        schedule = self._ramses_schedule(entity_id)
+    def _next_from_ramses(self, entity_id, now: datetime, record: bool = True):
+        """``(when, setpoint)`` of the controller's next switchpoint, or two Nones."""
+        upcoming = next_switchpoints(
+            self._ramses_schedule(entity_id, record), dt_util.as_local(now), 1
+        )
+        return (dt_util.as_utc(upcoming[0][0]), upcoming[0][1]) if upcoming else (None, None)
+
+    def _schedule_from_ramses(self, entity_id: str | None, record: bool = True) -> float | None:
+        schedule = self._ramses_schedule(entity_id, record)
         if not schedule:
             return None
         now = dt_util.now()
@@ -889,20 +943,55 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         return None
 
     def _sensor_gap(self, d: OTCoordinatorData, now: datetime) -> float | None:
-        """Filtered ``air_temp - zone_temp``, kept across restarts; 0 when they are one sensor."""
+        """Filtered ``air_temp - zone_temp``, kept across restarts; 0 when they are one sensor.
+
+        Learnt only while the room's sensor shows signs of life (``air_evidence_at``): the
+        last value of a sensor that has stopped, set against a room still warming or
+        cooling, would teach it nonsense. Up to ``AIR_QUIET`` of that is unavoidable, so the
+        gap as it stood at the latest sign of life is kept too (``sensor_gap_sure``), and
+        that is the one a stand-in reading is corrected by.
+        """
         if d.air_temp_source.startswith(f"{self._config.get(CONF_PRIMARY_CLIMATE)}."):
             return 0.0
         previous = self._store.get("sensor_gap")
         at = dt_util.parse_datetime(str(self._store.get("sensor_gap_at") or ""))
         if d.air_temp is None or d.zone_temp is None:
             return None if previous is None else round(float(previous), 2)
+        heard = d.air_evidence_at
+        if previous is not None and (heard is None or now - heard > AIR_QUIET):
+            return round(float(previous), 2)
         elapsed_h = (now - at).total_seconds() / 3600 if at is not None else 0.0
         gap = gap_step(
-            None if previous is None else float(previous), d.air_temp - d.zone_temp, elapsed_h
+            None if previous is None else float(previous),
+            d.air_temp - d.zone_temp,
+            min(elapsed_h, GAP_MAX_STEP_H),
         )
         self._store.set("sensor_gap", gap)
         self._store.set("sensor_gap_at", now.isoformat())
+        if heard is not None and heard != self._gap_evidence_at:
+            self._gap_evidence_at = heard
+            self._store.set("sensor_gap_sure", gap)
         return round(gap, 2)
+
+    def _sure_gap(self) -> float | None:
+        """The sensor gap as it stood when the room's sensor was last heard from."""
+        gap = self._store.get("sensor_gap")
+        if gap is None:
+            return None
+        return float(self._store.get("sensor_gap_sure", gap))
+
+    def quiet_reading_holds(self, air: float, source: str) -> bool:
+        """Whether the thermostat bears out a room sensor that has gone quiet.
+
+        In a steady room a sensor that only reports changes is silent for an hour or more;
+        one with a dead battery is silent too, and its last value drifts away from the room.
+        The zone's own temperature plus the sensors' usual difference tells them apart.
+        """
+        zone = self._temperature_attr(self._config.get(CONF_PRIMARY_CLIMATE), "current_temperature")
+        gap = self._sure_gap()
+        if source != self._air_sensor or zone is None or gap is None:
+            return False
+        return abs(air - (zone + gap)) <= AIR_QUIET_TOLERANCE_K + 1e-9
 
     def _air_observation(self, d, geometry, source_read, unheard, now):
         """Describe this cycle's air reading for the pre-heat planner and the record.
@@ -1042,13 +1131,12 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         True when the reading was corrected.
         """
         primary = f"{self._config.get(CONF_PRIMARY_CLIMATE)}.current_temperature"
-        gap = self._store.get("sensor_gap")
+        gap = self._sure_gap()
         if not d.air_standin or d.air_temp is None or d.air_temp_source != primary or gap is None:
             return False
-        d.air_temp = round(d.air_temp + float(gap), 2)
-        fallbacks.append(
-            f"stand-in reading corrected by the usual sensor gap ({float(gap):+.1f} K)"
-        )
+        self._store.set("sensor_gap", gap)
+        d.air_temp = round(d.air_temp + gap, 2)
+        fallbacks.append(f"stand-in reading corrected by the usual sensor gap ({gap:+.1f} K)")
         return True
 
     def _unheard_air(self, d: OTCoordinatorData, now: datetime, fallbacks: list[str]) -> bool:
@@ -1426,6 +1514,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if self._retry_cancel is not None:
             self._retry_cancel()
             self._retry_cancel = None
+        ir.async_delete_issue(self.hass, DOMAIN, self._failure_issue)
         await self._schedule_fetcher.stop()
         await super().async_shutdown()
 
@@ -1433,7 +1522,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
     # Action
     # ------------------------------------------------------------------
 
-    def _preheat_target(self, d, zone, geometry, env, fallbacks):
+    def _preheat_target(self, d, zone, geometry, env, fallbacks, away_k=0.0):
         """Air target for the upward switchpoint ahead, same model as the target in force."""
         if (
             geometry is None
@@ -1446,7 +1535,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         ):
             return None
         try:
-            target = zone.next_switchpoint_setpoint + d.occupancy_offset - d.away_setback_k
+            target = zone.next_switchpoint_setpoint + d.occupancy_offset - away_k
             air = required_air_temperature(
                 geometry.surfaces, env, target, self._model_params(geometry)
             ).air_setpoint
@@ -1505,10 +1594,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         brief = fallback and now - self._air_fallback_since < AIR_FALLBACK_HOLD
         return starting or brief
 
+    def _forecasting(self) -> bool:
+        return self.predictive_maintenance_enabled or self.predictive_braking_enabled
+
     def _maintenance_now(self, d, now, limit, period_s) -> float:
+        # A room with no occupancy sensor to ask goes by the house, like one with it off.
+        by_house = d.occupancy_status == "disabled" or not self._config.get(CONF_OCCUPANCY_SENSOR)
         occupied = (
             d.occupancy_status == "occupied" and d.away_status in ("home", "visitor", "off")
-        ) or (d.occupancy_status == "disabled" and d.away_status in ("home", "visitor"))
+        ) or (by_house and d.away_status in ("home", "visitor"))
         if (
             not occupied
             or d.away_setback_k
@@ -1521,9 +1615,15 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         ):
             self._cooling.clear()
             return 0.0
-        return self._cooling.push(
-            now, d.air_temp_source, d.air_setpoint, d.air_temp, limit, period_s
-        )
+        args = (now, d.air_temp_source, d.air_setpoint, d.air_temp)
+        if self.predictive_maintenance_enabled:
+            push = self._cooling.push(*args, limit, period_s)
+        else:
+            self._cooling.observe(*args)
+            push = 0.0
+        if self.predictive_braking_enabled:
+            d.brake_cap_k = self._cooling.brake_cap(now, limit)
+        return push
 
     def _cycle_shadow(self, d, inputs, zone_push):
         """Evaluate the alternative after deciding, with no access to the write path."""
@@ -1621,7 +1721,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         state = replace(state, hold=hold, hold_at=now)
         self._overdrive = overdrive_step(state, with_hold(push, hold, limit, short), now, period_s)
         # A forecast never feeds the learned hold or the restored overdrive.
-        if self.predictive_maintenance_enabled:
+        if self._forecasting() and self._forecast_fits:
             self._cycle_limit = min(MAX_PUSH_K, limit)
             self._cycle_period = period_s
             d.maintenance_push_k = self._maintenance_now(d, now, limit, period_s)
@@ -1643,6 +1743,38 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if abs((plan.switch_at - zone.next_switchpoint_at).total_seconds()) > 600:
             return "off", False  # a plan for some other switchpoint
         return mode, True
+
+    def _end_window_setback(self, decision: Decision, inputs: PolicyInputs) -> Decision:
+        """Hand the room back when its next target cannot be sent after a window setback.
+
+        The setback goes out whatever the room sensor says; an ordinary target does not. With
+        a quiet sensor the room would stay at the setback until the override ran out.
+        """
+        held = inputs.memory.last_written_setpoint
+        if (
+            decision.action is not Action.WRITE
+            or decision.state is State.WINDOW_OPEN
+            or held is None
+            or abs(held - inputs.params.window_setpoint) > THERMOSTAT_STEP / 2
+            or self._write_guard(False) is None
+            or self._write_guard(True) is not None
+        ):
+            return decision
+        return replace(
+            decision,
+            action=Action.RELEASE,
+            setpoint=None,
+            reason=f"{decision.reason}; window closed, room sensor not usable: "
+            "back to the schedule",
+            memory=replace(
+                inputs.memory,
+                last_written_setpoint=None,
+                last_written_at=None,
+                window_open_since=decision.memory.window_open_since,
+                window_closed_at=decision.memory.window_closed_at,
+                window_override_engaged=decision.memory.window_override_engaged,
+            ),
+        )
 
     def _command_target(self, decision: Decision, zone: ZoneState) -> float | None:
         """The thermostat setpoint expected after a command.
@@ -1955,17 +2087,26 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             "reason": decision.reason,
             "service": "ramses_cc.set_zone_mode",
         }
-        allowed = self._write_guard()
+        # Handing the zone back and closing it down for an open window are right whatever the
+        # room sensor says, so a quiet or missing one does not stop them.
+        block = self._write_guard(
+            decision.action is Action.RELEASE or decision.state is State.WINDOW_OPEN
+        )
+        self._block = block
         # A guard that keeps blocking the same command every cycle is journalled once
         # at the standard level; the repeats are routine.
         first_block = self._journal_changed(
-            "blocked", None if allowed else (command["action"], command["setpoint"])
+            "blocked", None if block is None else (command["action"], command["setpoint"], block)
         )
-        routine = not allowed and not first_block
+        routine = block is not None and not first_block
         self._journal("command_requested", {**command, "outcome": "requested"}, routine=routine)
-        if not allowed:
+        if block is not None:
             self.write_status = "blocked"
-            self._journal("command_result", {**command, "outcome": "blocked"}, routine=routine)
+            self._journal(
+                "command_result",
+                {**command, "outcome": "blocked", "block_reason": block},
+                routine=routine,
+            )
             return False
         primary = self._config.get(CONF_PRIMARY_CLIMATE)
         if not primary:
@@ -2084,7 +2225,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             # including the cancellation that asyncio.timeout uses to enforce the bound.
             async with self._cycle_lock:
                 async with asyncio.timeout(CYCLE_TIMEOUT):
-                    return await self._cycle()
+                    data = await self._cycle()
+            if self._cycle_failures:
+                self._cycle_failures = 0
+                ir.async_delete_issue(self.hass, DOMAIN, self._failure_issue)
+            return data
         except TimeoutError:
             _LOGGER.error(
                 "OT %s: control cycle exceeded %.0f s and was abandoned",
@@ -2093,19 +2238,89 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             )
             self._journal("decision", {"outcome": "cycle_timeout", "timeout_s": CYCLE_TIMEOUT})
             if self.data is not None:
-                note = "cycle timed out; showing last good data"
-                if note not in self.data.fallbacks:
-                    self.data.fallbacks = [*self.data.fallbacks, note]
-                return self.data
+                return self._after_failure("cycle timed out")
+            self._count_failure("cycle timed out")
             raise UpdateFailed("control cycle timed out") from None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("OT %s: update failed", self.room_name)
             if self.data is not None:
-                note = f"update failed ({type(exc).__name__}); showing last good data"
-                if note not in self.data.fallbacks:
-                    self.data.fallbacks = [*self.data.fallbacks, note]
-                return self.data
+                return self._after_failure(f"update failed ({type(exc).__name__})")
+            self._count_failure(f"update failed ({type(exc).__name__})")
             raise UpdateFailed(str(exc)) from exc
+
+    @property
+    def _failure_issue(self) -> str:
+        return f"room_control_failed_{self.journal_room_id or self.room_id}"
+
+    def _after_failure(self, what: str) -> OTCoordinatorData:
+        """The last good data for a failure or two; after that the room is shown as failed.
+
+        A failed room carries no temperatures or targets, so the boiler, heat spreading and
+        the warm-up planner leave it out rather than act on figures that stopped moving.
+        """
+        self._count_failure(what)
+        if self._cycle_failures < CYCLE_FAILURES_MAX:
+            note = f"{what}; showing last good data"
+            if note not in self.data.fallbacks:
+                self.data.fallbacks = [*self.data.fallbacks, note]
+            return self.data
+        self.air_observed = None
+        failed = OTCoordinatorData(
+            state=STATE_FAILED,
+            reason=f"{what} {self._cycle_failures} times in a row; the room is not being "
+            "controlled and returns to its Evohome schedule",
+            mode=self._mode,
+            enabled=self._enabled,
+            last_run=self.data.last_run,
+            last_write=self.data.last_write,
+            last_written_setpoint=self.data.last_written_setpoint,
+            time_window_active=False,
+        )
+        self._command_data(failed)
+        return failed
+
+    def _count_failure(self, what: str) -> None:
+        """One more failed check in a row; the third is reported."""
+        self._cycle_failures += 1
+        if self._cycle_failures == CYCLE_FAILURES_MAX:
+            self._cooling.clear()
+            self._journal("decision", {"state": STATE_FAILED, "reason": what, "outcome": "failed"})
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._failure_issue,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="room_control_failed",
+                translation_placeholders={"room": self.room_name, "error": what},
+            )
+
+    def _unconfirmed(self, now: datetime, zone: ZoneState, minutes: float) -> float | None:
+        """A setpoint of ours that may be on the zone without our knowing, or None.
+
+        Two cases. A write whose service call failed or timed out may still have gone out:
+        until a later command gets through, that value is ours and what is wanted now is sent
+        again. And a command that was sent, but after the readback time the zone still
+        reports exactly what it did before it: that one is repeated once.
+        """
+        span = timedelta(minutes=minutes)
+        if self._attempted is not None:
+            value, at = self._attempted
+            if timedelta(0) <= now - at < span:
+                return value
+            self._attempted = None
+        before, current = self._pre_send_setpoint, zone.current_setpoint
+        if (
+            self._lost_retry_used
+            or self._command_reverted
+            or not self._readback_timed_out
+            or self._readback_status != "readback_different"
+            or None in (self._pending_target, self._sent_at, before, current)
+            or now - self._sent_at >= span
+            or abs(current - before) > THERMOSTAT_STEP / 2
+        ):
+            return None
+        return before if self._pending_action is Action.RELEASE else self._pending_target
 
     async def _cycle(self) -> OTCoordinatorData:
         now = dt_util.utcnow()
@@ -2162,7 +2377,10 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # A stood-down room is outside its window as far as everything that learns from or
         # pushes the room is concerned: no overdrive, no warm-up, no catch-up.
         d.time_window_active = self._within_time_window(now_local) and passive is None
-        d.away_setback_k, d.away_status = self._away_now(d, now)
+        away_k, d.away_status = self._away_now(now)
+        # Outside the window the room follows its schedule. A pre-heat that starts before
+        # the window opens is still for an empty house, so it does take the setback.
+        d.away_setback_k = away_k if d.time_window_active else 0.0
 
         # --- environment and model -------------------------------------
         env, env_info = self._environment(geometry, fallbacks)
@@ -2251,7 +2469,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 except ValueError:
                     pass
 
-        preheat_goal = self._preheat_target(d, zone, geometry, env, fallbacks)
+        preheat_goal = self._preheat_target(d, zone, geometry, env, fallbacks, away_k)
         d.preheat_setpoint = preheat_goal
         d.flow_temp_used = self._flow_temperature()
         if geometry is not None and d.flow_temp_used is not None and d.air_temp is not None:
@@ -2290,17 +2508,23 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if window_open:
             self._cooling.clear()
             d.maintenance_push_k = 0.0
+            d.brake_cap_k = None
         maintaining = d.maintenance_push_k > 0 and d.maintenance_push_k > d.overdrive_k
         zone_push = d.maintenance_push_k if maintaining else d.overdrive_k
         spreading = d.spread_mode == "active" and d.spread_k is not None and d.spread_k > zone_push
         if spreading:
             zone_push = d.spread_k
+        braking = d.brake_cap_k is not None and zone_push > d.brake_cap_k
+        if braking:
+            zone_push = d.brake_cap_k
         if computed is not None and zone_push:
             computed = round(computed + zone_push, 2)
         preheat_zone = to_zone(preheat_goal, d.sensor_offset_k)
         if preheat_zone is not None and d.preheat_push_k:
             # The pre-heat push: a room behind its plan keeps its valve open.
             preheat_zone = round(preheat_zone + d.preheat_push_k, 2)
+        params = self._policy_params()
+        lost = self._unconfirmed(now, zone, params.override_minutes)
         inputs = PolicyInputs(
             now=now,
             room_enabled=self._enabled,
@@ -2315,6 +2539,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             any_window_open=window_open,
             command_reverted=self._command_reverted,
             retry_reverted_command=(self._command_reverted and not self._reversion_retry_used),
+            unconfirmed_setpoint=lost,
             preheat_setpoint=preheat_zone if preheating else None,
             # Pre-heating means the room is below where it is being taken.
             room_wants_heat=preheating
@@ -2323,7 +2548,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 and d.air_setpoint is not None
                 and d.air_temp <= d.air_setpoint + 1e-6
             ),
-            params=self._policy_params(),
+            params=params,
         )
         restored = self._restore_complete and hub_data is not None and hub_data.restore_complete
         if not restored:
@@ -2344,10 +2569,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             )
             self._schedule_retry()
         else:
-            decision = decide(inputs)
+            decision = self._end_window_setback(decide(inputs), inputs)
         if decision.state not in (State.ACTIVE, State.SHADOW):
             self._cooling.clear()
             d.maintenance_push_k = 0.0
+            d.brake_cap_k = None
         d.state, d.reason, d.action = decision.state.value, decision.reason, decision.action.value
         d.would_write = (
             decision.would_write if decision.state is State.SHADOW else decision.setpoint
@@ -2367,7 +2593,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             d.reason += f"; pre-heat (shadow) would command {preheat_goal:.1f}"
         if d.away_setback_k and decision.state in (State.ACTIVE, State.SHADOW, State.PREHEAT):
             d.reason += f"; away -{d.away_setback_k:.1f}"
-        if spreading and decision.state in (State.ACTIVE, State.SHADOW):
+        if braking and decision.state in (State.ACTIVE, State.SHADOW):
+            d.overdrive_k = zone_push
+            d.reason += f"; predictive braking {zone_push:+.1f}"
+        elif spreading and decision.state in (State.ACTIVE, State.SHADOW):
+            d.spread_applied = decision.state is State.ACTIVE
             d.reason += f"; spreading heat {d.spread_k:+.1f}"
         elif maintaining and decision.state in (State.ACTIVE, State.SHADOW):
             # The rooms card shows the effective push, while the store retains
@@ -2396,6 +2626,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     "overdrive_k": d.overdrive_k,
                     "overdrive_hold_k": d.overdrive_hold_k,
                     "maintenance_push_k": d.maintenance_push_k,
+                    "brake_cap_k": d.brake_cap_k,
                     "spread_k": d.spread_k,
                     "spread_mode": d.spread_mode,
                     "preheat_push_k": d.preheat_push_k,
@@ -2411,6 +2642,11 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         d.window_override_active = decision.state is State.WINDOW_OPEN or (
             decision.state is State.SHADOW and inputs.any_window_open
         )
+        if self._forecasting() and not self._forecast_fits:
+            fallbacks.append(
+                "predictive maintenance and braking are paused: they need a room check at "
+                "least every 5 minutes"
+            )
         d.fallbacks = fallbacks
 
         memory = decision.memory
@@ -2478,6 +2714,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 self._command_reverted = False
                 if inputs.retry_reverted_command and decision.action is Action.WRITE:
                     self._reversion_retry_used = True
+                self._lost_retry_used = lost is not None and self._attempted is None
+                self._attempted = None
                 self._confirmed_target = None
                 self._confirmed_at = None
                 self._readback_at = None
@@ -2489,6 +2727,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 # The service never completed, so do not create a pending device
                 # acknowledgement.  Preserve any older pending command for a
                 # later observation, while this attempted command is explicit.
+                uncertain = self.write_status in ("service_timeout", "failed")
                 self._readback_status = (
                     self.write_status
                     if self.write_status in ("blocked", "service_timeout")
@@ -2501,7 +2740,21 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                     window_closed_at=memory.window_closed_at,
                     window_override_engaged=memory.window_override_engaged,
                 )
-                d.reason = decision.reason + " (service call failed; will retry)"
+                why = "service call failed"
+                if self._readback_status == "blocked":
+                    why = f"not sent: {self._block}"
+                elif uncertain and decision.action is Action.WRITE:
+                    # The packet may have gone out all the same: the value is ours if it
+                    # turns up on the zone, also after a restart.
+                    self._attempted = (target, now)
+                    memory = replace(
+                        memory,
+                        recent_writes=(
+                            *(w for w in memory.recent_writes if w[0] != target),
+                            (target, now),
+                        )[-RECENT_WRITES_KEPT:],
+                    )
+                d.reason = f"{decision.reason} ({why}; will retry)"
         manual = (memory.manual_detected_at, memory.manual_release_at, memory.manual_setpoint)
         if self._journal_changed("manual", manual):
             self._journal(
@@ -2521,7 +2774,28 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         d.last_written_setpoint = memory.last_written_setpoint
         d.last_write = memory.last_written_at
         self._command_data(d)
-        await self._store.async_save()
+        await self._save(None if memory != inputs.memory else now)
         if hub_data is not None:
-            await hub_data.async_save()
+            await hub_data.async_save(now)
         return d
+
+    async def flush(self) -> None:
+        """Write anything still waiting; nothing if no cycle has run."""
+        if self._saved_at is not None:
+            await self._save()
+
+    async def _save(self, now: datetime | None = None) -> None:
+        """Write the room's store; with ``now``, only when the last write is long enough ago.
+
+        Overrides and commands are written at once (``now`` left out). What the room learns
+        between them moves every minute and waits (see ``hub.SAVE_EVERY_S``).
+        """
+        at = now or dt_util.utcnow()
+        if (
+            now is not None
+            and self._saved_at is not None
+            and 0 <= (at - self._saved_at).total_seconds() < SAVE_EVERY_S
+        ):
+            return
+        self._saved_at = at
+        await self._store.async_save()

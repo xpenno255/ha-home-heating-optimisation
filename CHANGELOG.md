@@ -2,6 +2,59 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.41.0 - safer when something fails, warm-ups learnt from the right target, far less writing to disk
+
+This release follows an independent review of the whole integration. There are no new settings to fill in, and settings, learnt values and history carry over.
+
+### Rooms
+
+- **Braking near the goal.** A warm room whose air is climbing gives up its push before it reaches the goal, so the radiator's stored heat does less overshooting. Each room has its own **Predictive braking enabled** switch, off by default.
+- Small movements of the goal (0.1 °C, from the comfort offset) no longer restart predictive maintenance or braking. Both also work in a room with no occupancy sensor of its own, using whether anyone is home, and the room report says when its checks are too far apart for them.
+- A room sensor that dies while the room is warming or cooling no longer leaves the room too warm or too cold. Learning of the gap between the two sensors stops after 30 minutes without a sign of life, and the stand-in uses the last gap known to be sound.
+- A sensor that has gone quiet (30 minutes to 3 hours) no longer holds up a window setback or handing the room back to its schedule. When a write is held up, the journal says why. If the sensor is still quiet when the window closes, the room goes back to its schedule.
+- A command that timed out but reached the controller anyway is recognised as HHO's own, not taken for someone turning the dial. A command that shows no effect is sent once more.
+- An early pre-heat takes the away setback into account, and a phone losing its location for less than 10 minutes no longer resets the away timer.
+- When the cloud schedule has not updated for over an hour, the controller's own schedule is used, for the next warm-up as well.
+- A room whose checks fail three times running shows `failed` and raises a repair, instead of quietly standing still.
+- Heat spreading no longer builds up while a room is braking.
+
+### Warm-ups
+
+- **Warm-up pace is learnt from the room's own goal.** It was learnt from the zone setpoint, which includes HHO's pushes and, in a room with its own sensor, is in the thermostat's terms. That made some rooms look faster than they are. Fragments of warm-ups after a restart are no longer counted.
+- Leads already learnt are handed over to the new pace across four arrivals, once a room has four warm-ups measured the new way. Start times change gradually.
+- A pre-heat with at least 30 minutes of useful heating before a hot water charge starts on time and carries on, instead of waiting for the charge to end.
+- One room's bad data no longer stops planning or learning for the others.
+
+### Boiler and hot water
+
+- **The weekly 60 °C session** can start late if at least 45 minutes remain, repeats a raise that was not confirmed, and raises a repair if it did not complete.
+- Putting the hot water target back to normal is retried until it is confirmed.
+- If the outdoor temperature or the maximum flow goes missing, the flow is held and then worked out from a cautious assumption, instead of being left to the boiler dial. A repair is raised after an hour.
+- A flow target set by hand lasts for the whole hold period, and `hold` really holds. A target or maximum below the heating minimum is respected as "off".
+- A minimum burn period is put back promptly after a restart.
+- Daily energy totals keep what was used across gaps of up to an hour.
+- Removed: the unused hot water return-ceiling option.
+
+### Starting, stopping and safety
+
+- **Heating control starts even when MQTT is late or down.** Before, the whole integration failed to load. MQTT is retried every 10 seconds.
+- Deleting the old integrations HHO replaced no longer blocks control.
+- Renamed entities are followed in every settings section, and a renamed meter keeps its history. Renaming a room is passed on to its controller.
+- **Services that hand over, roll back, import or migrate now need an administrator and `confirm: true`.** `set_preheat_lead`, `reload_house_model` and the text of household notes need an administrator. Automations that run by themselves are not affected by the administrator check. Check any script of your own that calls them.
+- The errors about an "unknown job listener" at shutdown are gone.
+
+### Storage and reports
+
+- **The journal and heating history are kept in daily files that are only added to.** Each save rewrote the whole file, which on the author's system was estimated at about 26 GB a day. Rare events (pre-heats, overrides, hot water) keep their full 30 days however busy the rest is.
+- HHO adds far less to the Home Assistant database: about 60 % less in a simulated day.
+- The scorecard shows the heating gas expected for the day's weather, and splits comfort into "not short" and "over". Days with gaps in the data no longer give a misleading gas figure.
+- The card says when a room is not controlled or its controller is not running, and no longer goes stale in a quiet house.
+- Removed: the per-room analytics sensors (the figures are still in `get_report`) and the room and hot water trials. A trial that is running is put back to normal first.
+
+### Going back
+
+0.40.1 can be reinstalled and starts from its own journal and history files, which are left as they were at the update. It will not have the journal events and history recorded in between; settings and learnt values stay.
+
 ## 0.40.1 - a door closed overnight no longer sets a room back the next morning
 
 - **Fix: doors and windows are followed around the clock.** A room outside its operating window, or switched off, on holiday or stood down, now still records an outside door or window opening and closing. Until now those checks stopped before the contact was looked at, so a door that closed overnight was only noticed when the room next started, and the close delay (15 minutes at the window setpoint) began then.
@@ -113,14 +166,14 @@ Remaining commissioning and roadmap work is tracked in the [GitHub backlog index
 - The Evohome line now shows the heat-spreading lift ("spreading +0.6") whenever it stands in for the overdrive in the target sent to Evohome; before, it showed the overdrive that was not being applied, so the line did not add up.
 - The summary counts cooling and spreading rooms separately, and the top line shows "Away −1.0°" while the away setback is on ("Away heading home" while it is lifted for someone who left work).
 - The overview sensor's rooms carry `spread`, `cooling` (`away`, `schedule` or none), `comfort` (the comfort target) and `away`; `house` carries `away_status` and `away_setback`.
-- Why: the card compares the room with the target HHO is aiming at, which is right, but on 24 Nov the Living room read "2.2° above" at 23:00 and "1.2° above" at midnight only because the schedule had dropped from 20.0 to 18.0 at 22:30; on 25 Nov every room turned further "above" at 08:28 when the away setback lowered the targets. Neither is the heating overshooting.
+- Why: the card compares the room with the target HHO is aiming at, which is right, but on 24 Nov the Living room read "2.2° above" at 23:00 and "1.2° above" at midnight only because the schedule had dropped from 20.0 to 18.0 at 22:30; in the same way every room turned further "above" whenever the away setback lowered the targets. Neither is the heating overshooting.
 - **Away setback: back at work brings it back.** When the setback has lifted because someone left a work zone, it now returns once everyone who left has been back in a work zone for five minutes, at the depth it had reached (the clock for the deeper stage never stopped). Leaving again lifts it again. Until now the lift ran its full `resume_minutes` (90) whatever happened. A lift already running when this version starts keeps the old rule. The report's `away` block has `back_at_work_since`.
-- Why: a walk out of the office at lunchtime heated an empty house at full target for an hour and a half. The phone history shows such exits on both office days checked (23 Nov 12:28-12:36 and 12:50-12:57; 24 Nov 13:17-13:25). Five minutes rather than at once because the same history shows a phone crossing the edge of the zone twice within three minutes.
+- Why: a walk out of the office at lunchtime heated an empty house at full target for an hour and a half. Such short exits turned out to be common. Five minutes rather than at once because a phone can cross the edge of a zone twice within a few minutes.
 
 ## 0.33.0 - a room's say over the flow temperature follows its radiator, and starts learn from arrivals
 
 - **Say over the flow temperature.** The whole house shares one flow temperature, so a room now has a say over it in proportion to its radiator: full say from `flow_say_full_kw` (warm-up options, default 4 kW; 0 gives every room full say), less in proportion below that. This applies to three things: the demand correction is now driven by the most-open valve with each valve counted by its say (boiler data `weighted_demand`) instead of the plain most-open valve; a pre-heating room's lag behind its plan asks for flow by its say; and a room in catch-up raises the flow by its say.
-- Why: on 24 Nov at 3.5 C outside the weather curve asked for 54.8 C and the target was 63 C, because the demand correction was at its +8 K maximum: the Spare Room (2.0 kW) is told about 3.5 K above its target to overcome its valve-head sensor, so its valve sits at 80-100 % all office day and it was the most-open valve. One small radiator kept the whole house's water 8 K hotter, including an hour-long burn at 63-64 C from 07:19 while the Kitchen and Living room were already on target; they then overshot by 0.8-0.9 K.
+- Why: on 24 Nov at 3.5 C outside the weather curve asked for 54.8 C and the target was 63 C, because the demand correction was at its +8 K maximum: the Spare Room (2.0 kW) is told about 3.5 K above its target to overcome its valve-head sensor, so its valve sits at 80-100 % all day and it was the most-open valve. One small radiator kept the whole house's water 8 K hotter, including an hour-long burn at 63-64 C from 07:19 while the Kitchen and Living room were already on target; they then overshot by 0.8-0.9 K.
 - **Starts learn from arrivals.** Each pre-heat now records the room's temperature at the switchpoint. A room that was short starts earlier next time at that time of day, and one over its goal starts later: the shortfall is turned into minutes at the pace the plan climbed at, and a share of it (`arrival_gain` in the pre-heat options, default 0.5; 0 turns it off) goes into the next start, at most 20 minutes per arrival and between 30 minutes later and 60 minutes earlier in all. Within 0.1 K counts as on time; a start held back by hot water teaches nothing. The plan's line stretches or shrinks with the start. Pre-heat events carry `switch_temperature`, `lead_error_minutes` and `lead_bias_minutes`.
 - Why: the planner did not learn from its own results. On 24 Nov the Living room was exactly on target at 07:00 and the Kitchen 0.3 K short, while the Utility and the Spare Room reached theirs 46-51 minutes late.
 
@@ -240,7 +293,7 @@ Remaining commissioning and roadmap work is tracked in the [GitHub backlog index
 ## 0.22.0 - per-room overdrive limit
 
 - New per-room number **`<room> control overdrive limit`** (0-3 K, 0.1 steps, default 0 = use the Overdrive limit in the warm-up settings). When set, it replaces the house-wide limit for that room's overdrive and its pre-heat push.
-- Why: on 2 Nov the Spare Room (office from 08:00, target 19.5) sat at 18.3-18.6 by its room sensor for three hours with the full +1.0 overdrive. Its Evohome sensor, in the radiator valve head, read 20.0-20.6 while heating (1.4-2 K above the room; about 1 K below it when idle), so Evohome kept the valve 40-60 % open against a 20.6 target.
+- Why: on 2 Nov the Spare Room (target 19.5) sat at 18.3-18.6 by its room sensor for three hours with the full +1.0 overdrive. Its Evohome sensor, in the radiator valve head, read 20.0-20.6 while heating (1.4-2 K above the room; about 1 K below it when idle), so Evohome kept the valve 40-60 % open against a 20.6 target.
 
 ## 0.21.1 - rooms card: tap a tile to open its thermostat
 
@@ -341,7 +394,7 @@ Remaining commissioning and roadmap work is tracked in the [GitHub backlog index
 - Weekly session: no session opens while visitor mode is on, and a session already raised when visitor mode starts is kept instead of being restored at the window end. If visitor mode ends inside the window, the weekly session may open for the rest of it.
 - Restarts and reloads keep a visitor target raised while visitor mode is on (weekly sessions are still restored on restart). If someone changes the target by hand, visitor mode switches off without pausing the weekly schedule. If the DHW schedule stops being usable, visitor mode switches off and the target is restored.
 - DHW schedule sensor: new state `visitor`; attributes gain `visitor` (`on`, `until`, `active`). Journal kind `dhw_schedule`, event `visitor` (`on`, `off`, `until`, `expired`, `external_change`, `rejected`, `unusable`).
-- Why: visitors on 27 Oct; the target had been set to 60 C by hand, which keeps every daily charge at 60 C until remembered and pauses the Saturday session.
+- Why: for visitors the target had been set to 60 C by hand, which keeps every daily charge at 60 C until remembered and pauses the Saturday session.
 
 ## 0.12.5 - walls follow the outdoor temperature slowly; night-sky cooling
 

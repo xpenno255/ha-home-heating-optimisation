@@ -1,6 +1,6 @@
 # Intervention journal
 
-Implemented 2026-09-20 (issue #17). The journal is a complete, event-by-event record of
+The journal is a complete, event-by-event record of
 what the controllers decided, what they asked Home Assistant to do, what the service
 layer reported, what the actuator read back, and what people changed. It complements
 the sampled controller context in [historical analytics](historical-analytics.md), which
@@ -30,9 +30,11 @@ observation sensor does not start a new era; rebinding an actuator does.
 
 Kinds: `decision`, `command_requested`, `command_sent`, `command_result`, `readback`,
 `manual_override`, `schedule_change`, `mode_change`, `handover`, `rollback`,
-`adjustment_note`, `gateway`, `energy`, `recommendation`, `trial`, `advisor_report`,
-`advisor_followup`, `migration`. The last eight are reserved for other features and
-are accepted by the API today.
+`adjustment_note`, `gateway`, `energy`, `recommendation`, `advisor_report`,
+`advisor_followup`, `migration`, `dhw_schedule`, `dhw_cutoff`, `dhw_anticycle`,
+`optimum`, `preheat`, `warmup_boost`, `sensor_watch`, `cycle_maintenance`,
+`circulation`. `trial` events come from a feature that was removed in v0.41.0; stored
+ones can still be read.
 
 ## What is recorded
 
@@ -69,7 +71,7 @@ happen, so a write that is sent and reverted within a minute produces both event
   of an unchanged target (only a successful one; its failures are always kept), and
   repeats of a room write the ownership guard keeps blocking (the first block of each
   command is kept). Target changes, failures, readbacks and manual holds are always
-  recorded. At 4,000 events a day the 32,000-event cap covers eight days.
+  recorded. At 4,000 routine events a day their cap covers eight days.
 - **Debug** records every event. The boiler re-assertion alone adds about 4,300 events
   a day, so this mode retains fewer days.
 
@@ -77,12 +79,20 @@ The level is shown in the journal status sensor attributes and in diagnostics.
 
 ## Persistence, bounds and failure behaviour
 
-Events live in `.storage/home_heating_optimisation.<entry_id>.journal`. Saves are
-debounced: 30 seconds after the last record, on Home Assistant stop and on unload.
-The store keeps at most 32,000 events and 30 days. Older events are pruned at save
-time and `truncated` is reported when the cap dropped events. On load the file is
-validated; an unreadable or unsupported file is preserved untouched and the journal
-runs read-only for that session (`storage_read_only`). A failed save keeps events in
+Since 0.41 events live in daily files in the folder
+`.storage/home_heating_optimisation.<entry_id>.journal_log`; a save adds only the new ones,
+as a line holding a small compressed batch, and a damaged or cut-short line costs only
+itself. A small `…journal_index` file goes with them. Saves are debounced: 30 seconds after
+the last record, on Home Assistant stop and on unload. Events are kept for 30 days, with
+two separate caps: 32,000 for the routine kinds (`decision`, `readback` and the
+`command_…` kinds) and 12,000 for all the others together, so everyday traffic cannot push
+out a pre-heat or an override. `truncated` is reported when a cap dropped events. Files
+past retention are deleted.
+
+The single `…journal` file used before is read once and then left as it is, so 0.40 can
+still start from it; after that it only takes up space. If it is unreadable or
+unsupported it is preserved untouched and the journal runs read-only for that session
+(`storage_read_only`). A failed save keeps events in
 memory (`save_failed`) and is retried with doubling delays (30 s, 1, 2, 4, 8 min
 cap); after ten consecutive failures retries stop until the next record, and a
 successful save resets the count. Recording is synchronous and
@@ -111,7 +121,7 @@ response_variable: journal
 
 `hours` defaults to 24 and is capped at 720. The response is
 `{"events", "count", "truncated", "status"}` with at most 2,000 events (the most
-recent are kept). `include_private: true` adds the note text; by default
+recent are kept). `include_private: true` (administrators only) adds the note text; by default
 `private_note` and other free-text keys are stripped, which is also how other
 features must consume the journal as evidence.
 

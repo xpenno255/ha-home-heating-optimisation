@@ -10,7 +10,6 @@ from .boiler.const import (
     DEFAULT_DHW_FLOW_MAX,
     DEFAULT_DHW_FLOW_MIN,
     DEFAULT_DHW_PROGRESS_MINUTES,
-    DEFAULT_DHW_RETURN_CEILING,
     DEFAULT_DHW_TARGET,
     DEFAULT_DHW_TIMEOUT_MINUTES,
     DEFAULT_FLOW_MAX,
@@ -57,7 +56,6 @@ BOILER_DEFAULTS: dict[str, Any] = {
     "flow_max": DEFAULT_FLOW_MAX,
     "dhw_flow_min": DEFAULT_DHW_FLOW_MIN,
     "dhw_flow_max": DEFAULT_DHW_FLOW_MAX,
-    "dhw_return_ceiling": DEFAULT_DHW_RETURN_CEILING,
     "min_hold_minutes": DEFAULT_MIN_HOLD_MINUTES,
     "manual_hold_minutes": DEFAULT_MANUAL_HOLD_MINUTES,
     "dhw_target": DEFAULT_DHW_TARGET,
@@ -266,8 +264,7 @@ def update_boiler(control: dict[str, Any], values: dict[str, Any]) -> None:
     flow_max = _number(values, "flow_max", 25, 90, DEFAULT_FLOW_MAX)
     dhw_min = _number(values, "dhw_flow_min", 30, 90, DEFAULT_DHW_FLOW_MIN)
     dhw_max = _number(values, "dhw_flow_max", 35, 90, DEFAULT_DHW_FLOW_MAX)
-    dhw_return = _number(values, "dhw_return_ceiling", 20, 80, DEFAULT_DHW_RETURN_CEILING)
-    if flow_min >= flow_max or dhw_min > dhw_max or dhw_return > dhw_max:
+    if flow_min >= flow_max or dhw_min > dhw_max:
         raise ControlConfigError("control_invalid_limits")
     wrapper = control.setdefault("boiler", {})
     wrapper["enabled"] = bool(values.get("enabled", True))
@@ -303,7 +300,6 @@ def update_boiler(control: dict[str, Any], values: dict[str, Any]) -> None:
             "flow_max": flow_max,
             "dhw_flow_min": dhw_min,
             "dhw_flow_max": dhw_max,
-            "dhw_return_ceiling": dhw_return,
             "min_hold_minutes": _number(
                 values, "min_hold_minutes", 0, 120, DEFAULT_MIN_HOLD_MINUTES
             ),

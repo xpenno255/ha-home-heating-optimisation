@@ -1,5 +1,8 @@
 # Same-temperature renewal acknowledgement — investigation (20 September 2026)
 
+> Investigation notes from September 2026, kept for reference. They describe that
+> installation and those versions, not how HHO works today.
+
 Status: **investigation complete; confirmation rules unchanged.** Issue #16.
 
 ## Question

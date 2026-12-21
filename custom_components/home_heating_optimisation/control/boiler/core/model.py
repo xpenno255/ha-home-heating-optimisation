@@ -81,19 +81,6 @@ class ReturnCorrectionState:
 
 
 # ---------------------------------------------------------------------------
-# Cycling guard (§3.2.4) — heating side; flat penalty while condition holds
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class CyclingGuardParams:
-    toggle_threshold: int = 3
-    window_minutes: float = 10.0
-    demand_threshold: float = 50.0
-    step_k: float = 3.0
-
-
-# ---------------------------------------------------------------------------
 # DHW (§3.3)
 # ---------------------------------------------------------------------------
 
@@ -103,32 +90,6 @@ class DhwParams:
     dhw_delta: float = 20.0
     dhw_flow_min: float = 55.0
     dhw_flow_max: float = 70.0
-    dhw_return_ceiling: float = 60.0
-    return_step_k: float = 3.0
-    cycling_step_k: float = 5.0
-    cycling_fail_limit: int = 2
-    toggle_threshold: int = 3
-    window_minutes: float = 10.0
-
-
-@dataclass(frozen=True)
-class DhwCyclingState:
-    """Tracks whether the cycling guard has already tried once and failed.
-
-    `last_intervention_at` (v0.2.1 review fix 3a) marks the last time an
-    attempt was counted (a correction step or the sticky hold itself); only
-    ignitions occurring after that point count towards the next attempt, so a
-    single stale batch of ignitions sitting in the 10-minute window cannot
-    keep re-triggering attempts on every 60 s poll.
-    """
-
-    attempts: int = 0
-    holding: bool = False  # sticky: once True, stays True until manually cleared
-    last_intervention_at: datetime | None = None
-    # Cumulative correction from interventions this charge. Persists across
-    # quiet polls — a -5 K step must keep holding the flow down while we wait
-    # to see whether new ignitions accrue, not evaporate on the next poll.
-    correction_k: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +127,13 @@ class WriteMemory:
 class ManualHoldParams:
     hold_minutes: float = 30.0
     tolerance: float = 0.5
+    # A hand-set value below this is "off", not a flow temperature.
+    off_below: float = 0.0
 
 
 @dataclass(frozen=True)
 class ManualHoldState:
+    """A flow set by hand: when it was noticed, and the value to keep."""
+
     detected_at: datetime | None = None
+    value: float | None = None

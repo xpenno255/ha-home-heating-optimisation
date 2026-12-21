@@ -24,6 +24,13 @@ EMPTY = {
     "last": None,
     # Visitor mode: keep the higher target until switched off or `until` (ISO) passes.
     "visitor": {"on": False, "until": None},
+    # Keys below are unknown to v0.40.1, which ignores them.
+    # When the schedule was enabled or last changed: {"key": schedule_key, "since": ISO}.
+    "armed": None,
+    # The latest weekly session: {"day", "outcome", "skipped": reason or None}.
+    "weekly": None,
+    # The latest weekly session that failed, until one completes: {"day", "outcome"}.
+    "weekly_problem": None,
 }
 PARAM_KEYS = ("setpoint", "overrun", "differential")
 
@@ -81,6 +88,9 @@ class DhwStore:
                 raise ValueError("invalid_transaction")
             if not valid_visitor(state["visitor"]):
                 state["visitor"] = deepcopy(EMPTY["visitor"])
+            for key in ("armed", "weekly", "weekly_problem"):
+                if not isinstance(state[key], dict):
+                    state[key] = None
             self.data = state
         except Exception:
             # Keep the file for inspection; the schedule makes no writes until reload.
@@ -89,12 +99,19 @@ class DhwStore:
             self.ready = False
             self.status = "storage_read_only"
 
-    async def save(self):
-        """Persist; a failure is recorded, never raised. Callers write nothing on False."""
+    async def save(self, verify=False):
+        """Persist; a failure is recorded, never raised. Callers write nothing on False.
+
+        Home Assistant only logs a disk error, so ``verify`` (used before a target is
+        raised) reads the file back, off the event loop.
+        """
         if not self.ready:
             return False
+        payload = {"schema": SCHEMA, "state": deepcopy(self.data)}
         try:
-            await self.backend.async_save({"schema": SCHEMA, "state": deepcopy(self.data)})
+            await self.backend.async_save(payload)
+            if verify and await self.backend.async_load() != payload:
+                raise OSError("saved state could not be read back")
         except Exception:
             LOGGER.warning("DHW schedule state could not be saved")
             self.status = "save_failed"

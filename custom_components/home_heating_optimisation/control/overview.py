@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -9,11 +11,15 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN, NAME, VERSION
+from .comfort.coordinator import STATE_FAILED
 
 ENTITY_ID = f"sensor.{DOMAIN}_rooms_overview"
 # A comfort target lowered by at least this much (a schedule step down, the away setback)
 # leaves the room to cool: until it has, being over the target is not an overshoot.
 COOLING_DROP_K = 0.25
+# The card calls figures older than 10 minutes stale. In a quiet house nothing in them moves
+# for longer than that, so while the rooms' cycles keep running they are published again.
+HEARTBEAT = timedelta(minutes=5)
 # The room has cooled once it is this close to the lowered target.
 COOLING_DONE_K = 0.15
 
@@ -64,18 +70,19 @@ def cooling_step(mark, last, d):
 
 
 def spread_lift(d):
-    """The heat-spreading lift in the target sent to Evohome, or None when overdrive is.
+    """The heat-spreading lift in the target sent to Evohome, or None when it is not in it.
 
-    The same rule as the room cycle: a lift stands in for the overdrive when it is the
-    larger of the two, and 0.0 is still a lift (it takes a negative overdrive off).
+    The room cycle says whether it is: a lift stands in for the overdrive when it is the
+    larger of the two, gives way to predictive braking, and 0.0 is still a lift (it takes a
+    negative overdrive off).
     """
-    if d.preheating or d.spread_mode != "active" or d.spread_k is None:
-        return None
-    return d.spread_k if d.spread_k > d.overdrive_k else None
+    return d.spread_k if d.spread_applied else None
 
 
-def _sensor_note(controls, room_id):
-    """The sensor watch's line for this room (its sensor is silent, or its battery low)."""
+def _room_note(controls, room_id, d):
+    """One line of warning: the room's control has failed, or its sensor needs attention."""
+    if d.state == STATE_FAILED:
+        return "HHO cannot control this room · Evohome schedule in charge"
     watch = getattr(getattr(controls, "heating", None), "sensor_watch", None)
     try:
         return watch.note(room_id) if watch is not None else None
@@ -122,7 +129,7 @@ def room_view(controls, room_id, c, preheat, cooling=None):
         "calling": bool(demand),
         "preheat": pre,
         "climate": climate,
-        "sensor_note": _sensor_note(controls, room_id),
+        "sensor_note": _room_note(controls, room_id, d),
     }
 
 
@@ -218,7 +225,7 @@ class RoomsOverviewSensor(SensorEntity, RestoreEntity):
     _attr_should_poll = False
     _attr_icon = "mdi:home-thermometer"
     # Live view only: the room lists change every minute and are already recorded elsewhere.
-    _unrecorded_attributes = frozenset({"rooms", "house", "hot_water"})
+    _unrecorded_attributes = frozenset({"rooms", "house", "hot_water", "checked_at"})
 
     def __init__(self, controls):
         self.controls = controls
@@ -233,6 +240,7 @@ class RoomsOverviewSensor(SensorEntity, RestoreEntity):
             model="Heating control and analytics",
         )
         self._snapshot = None
+        self._published_at = None
         # Per room: why it is cooling to a lowered target, and the target it last had.
         self._cooling = {}
         self._comfort = {}
@@ -262,7 +270,7 @@ class RoomsOverviewSensor(SensorEntity, RestoreEntity):
         # While a room is still starting up its readings are not yet the room's own (a
         # thermostat's restored value, a target worked out before the sensor is heard):
         # they neither end a mark nor start one.
-        if c.data is None or c.data.state == "no_data":
+        if c.data is None or c.data.state in ("no_data", STATE_FAILED):
             return self._cooling.get(room_id)
         mark, last = cooling_step(self._cooling.get(room_id), self._comfort.get(room_id), c.data)
         if last is not None:
@@ -292,10 +300,16 @@ class RoomsOverviewSensor(SensorEntity, RestoreEntity):
         except Exception:  # noqa: BLE001 - the overview must never break on hot water
             hot_water = None
         snapshot = {"rooms": rooms, "house": house_view(self.controls), "hot_water": hot_water}
-        if snapshot == self._snapshot:
+        now = dt_util.utcnow()
+        quiet = snapshot == self._snapshot
+        if quiet and self._published_at is not None and now - self._published_at < HEARTBEAT:
             return
-        self._snapshot = snapshot
+        self._snapshot, self._published_at = snapshot, now
         self._attr_native_value = sum(1 for r in rooms if r.get("calling"))
-        self._attr_extra_state_attributes = {**snapshot, "card_version": VERSION}
+        self._attr_extra_state_attributes = {
+            **snapshot,
+            "card_version": VERSION,
+            "checked_at": now.isoformat(),
+        }
         if self.hass is not None:
             self.async_write_ha_state()

@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from custom_components.home_heating_optimisation.control.boiler.core.model import (
     ManualHoldParams,
     ManualHoldState,
@@ -204,14 +206,41 @@ def test_decide_write_no_target_reports_none():
     assert d.action is Action.NONE and d.would_write is None
 
 
-def test_decide_write_manual_hold_reports_would_write_but_no_action():
-    d = decide_write(Mode.MANUAL_HOLD, 50.0, Override.AUTO, WriteMemory(), T0)
-    assert d.action is Action.NONE and d.would_write == 50.0
+@pytest.mark.parametrize(
+    ("mode", "override"),
+    [(Mode.MANUAL_HOLD, Override.AUTO), (Mode.HEATING, Override.HOLD)],
+)
+def test_decide_write_keeps_sending_a_held_value(mode, override):
+    # Without a write the boiler falls back to its dial within about two minutes.
+    m = WriteMemory(last_written_setpoint=50.0, last_written_at=T0, last_target_change=T0)
+    d = decide_write(mode, 50.0, override, m, T0 + timedelta(minutes=1))
+    assert d.action is Action.WRITE and d.setpoint == 50.0 and not d.target_changed
+    # Never in shadow, which is also how an Evohome away/off stand-down runs.
+    assert decide_write(mode, 50.0, Override.SHADOW, m, T0).action is Action.NONE
 
 
-def test_decide_write_override_hold_never_writes():
-    d = decide_write(Mode.HEATING, 50.0, Override.HOLD, WriteMemory(), T0)
-    assert d.action is Action.NONE and d.would_write == 50.0
+def test_manual_hold_outlives_its_own_write_and_ignores_the_dial():
+    active, state = detect_manual_hold(55.0, 60.0, 75.0, T0, ManualHoldState())
+    assert active and state == ManualHoldState(T0, 55.0)
+    # Written back by us, then reverted to the dial, then pending: still the same hold.
+    for minutes, live in ((1, 55.0), (2, 75.0), (3, None), (29, 55.0)):
+        now = T0 + timedelta(minutes=minutes)
+        active, state = detect_manual_hold(live, 55.0, 75.0, now, state)
+        assert active and state == ManualHoldState(T0, 55.0)
+    active, state = detect_manual_hold(55.0, 55.0, 75.0, T0 + timedelta(minutes=30), state)
+    assert not active and state == ManualHoldState()
+
+
+def test_another_hand_change_starts_the_hold_again():
+    later = T0 + timedelta(minutes=20)
+    _, state = detect_manual_hold(55.0, 60.0, 75.0, T0, ManualHoldState())
+    active, state = detect_manual_hold(48.0, 55.0, 75.0, later, state)
+    assert active and state == ManualHoldState(later, 48.0)
+
+
+def test_a_late_readback_of_our_own_target_is_not_a_hand_change():
+    active, _ = detect_manual_hold(55.0, 60.0, 75.0, T0, ManualHoldState(), own_values=(55.0,))
+    assert not active
 
 
 def test_decide_write_first_cycle_writes_in_auto():

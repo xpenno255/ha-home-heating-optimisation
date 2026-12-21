@@ -7,8 +7,8 @@ from dataclasses import asdict
 from datetime import timedelta
 from functools import partial
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN
 from ..observations import watched_entities
+from ..stopping import async_listen_stop
 from .analyzer import compare_windows, compute_analytics
 from .backfill import async_backfill
 from .const import SAMPLE_SECONDS
@@ -56,6 +57,9 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.state_reader = state_reader or hass.states.get
         self.entry = entry
         self.config = config
+        # The configuration plus where each room's own goal is recorded (see ``start``). Kept
+        # apart, since any change to the configuration itself starts a new history era.
+        self.capture_config = config
         self.sources = watched_entities(config)
         self.store = HistoryStore(hass, entry.entry_id)
         self.backfill_status = "pending"
@@ -66,6 +70,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.last_capture = None
         self.calculation_lock = asyncio.Lock()
         self.unsubscribers = []
+        self.unwatch = None
         self.async_set_updated_data(
             calculate([], [], config, dt_util.utcnow(), hass.config.time_zone)
         )
@@ -84,18 +89,48 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         changed = {_event.data["entity_id"]} if hasattr(_event, "data") else set()
         before = self.source_states
         self.source_states = states
-        if should_capture(self.config, changed, before, states, now.timestamp(), self.last_capture):
+        config = self.capture_config
+        if should_capture(config, changed, before, states, now.timestamp(), self.last_capture):
             self.store.append(
-                snapshot(states, now, self.config, self.hass.config.units.temperature_unit)
+                snapshot(states, now, config, self.hass.config.units.temperature_unit)
             )
             self.last_capture = now.timestamp()
 
+    def with_goal_sensors(self):
+        """The configuration with each room's deficit sensor, which carries its air goal."""
+        registry = er.async_get(self.hass)
+
+        def sensor(room):
+            unique_id = f"{self.entry.entry_id}:room:{room['id']}:deficit"
+            return registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+
+        return {
+            **self.config,
+            "rooms": [{**r, "air_goal_sensor": sensor(r)} for r in self.config["rooms"]],
+        }
+
+    @callback
+    def watch(self):
+        """(Re)start following the sources, with the goal sensors under their present names."""
+        self.capture_config = self.with_goal_sensors()
+        self.sources = watched_entities(self.capture_config)
+        if self.unwatch:
+            self.unwatch()
+        self.unwatch = async_track_state_change_event(self.hass, self.sources, self.capture)
+
+    @callback
+    def renamed(self, event):
+        old = event.data.get("old_entity_id")
+        if old and any(r.get("air_goal_sensor") == old for r in self.capture_config["rooms"]):
+            self.watch()
+
     @callback
     def start(self):
+        self.watch()
         self.capture()
         self.unsubscribers.extend(
             [
-                async_track_state_change_event(self.hass, self.sources, self.capture),
+                self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self.renamed),
                 async_track_utc_time_change(
                     self.hass,
                     self.capture,
@@ -107,7 +142,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
                     self.schedule_refresh,
                     timedelta(minutes=self.config.get("update_interval_minutes", 15)),
                 ),
-                self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop),
+                async_listen_stop(self.hass, self.stop),
             ]
         )
         self.task = self.entry.async_create_background_task(
@@ -119,7 +154,7 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         self.backfill_status = "running"
         try:
             points, truncated, self.backfill_status = await async_backfill(
-                self.hass, self.config, now - timedelta(days=15), now
+                self.hass, self.capture_config, now - timedelta(days=15), now
             )
             await self.store.merge(points)
             self.store.truncated |= truncated
@@ -216,9 +251,10 @@ class AnalyticsCoordinator(DataUpdateCoordinator):
         if self.closed:
             return
         self.closed = True
-        for unsubscribe in self.unsubscribers:
+        for unsubscribe in (*self.unsubscribers, *([self.unwatch] if self.unwatch else [])):
             unsubscribe()
         self.unsubscribers.clear()
+        self.unwatch = None
         for task in (self.task, self.refresh_task):
             if task and not task.done():
                 task.cancel()

@@ -1,0 +1,28 @@
+name: Current Home Assistant
+# The tests against the newest Home Assistant release they can run on, once a week. It never
+# runs for a push or a pull request, so it cannot block one: a failure is an early warning.
+on:
+  schedule:
+    - cron: '20 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      # The test helpers ask for one exact Home Assistant release and follow new ones some weeks
+      # late; they do not run on any other, so this is the newest that can be tested.
+      - name: Install the newest test helpers and the Home Assistant release they are for
+        run: |
+          pip install pytest-homeassistant-custom-component
+          # Home Assistant's own choice of the libraries it leaves open to pip.
+          home=$(python -c 'import homeassistant; print(homeassistant.__path__[0])')
+          pip install -c "$home/package_constraints.txt" habluetooth
+          pip show homeassistant | grep Version >> "$GITHUB_STEP_SUMMARY"
+      - run: pytest -q

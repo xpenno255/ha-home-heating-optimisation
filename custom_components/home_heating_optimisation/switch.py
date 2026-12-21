@@ -27,6 +27,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                         "occupancy_enabled",
                         "sensor_match_enabled",
                         "predictive_maintenance_enabled",
+                        "predictive_braking_enabled",
                     ]
                 )
             ]

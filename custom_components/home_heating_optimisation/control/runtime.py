@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -15,6 +16,7 @@ from ..dhw.policy import dhw_config, usable
 from ..optimum.learning import DEFAULT_COAST_UP_K
 from ..optimum.preheat import PreheatRoom
 from ..optimum.preheat_policy import preheat_config
+from ..stopping import async_listen_stop
 from .away import AwayTracker, away_config
 from .boiler.coordinator import BFCCoordinator
 from .boiler.core.warmup import overdrive_k
@@ -22,7 +24,7 @@ from .boiler.dhw_policy import dhw_boiler_config
 from .boiler.hub import BoilerFlowHub
 from .boiler.warmup_policy import warmup_config
 from .comfort.const import CONF_RUN_INTERVAL
-from .comfort.coordinator import OTCoordinator
+from .comfort.coordinator import AIR_QUIET, OTCoordinator
 from .comfort.hub import OTHubData
 from .cycle_watch import CycleWatch
 from .sensor_watch import stale_limit
@@ -66,11 +68,23 @@ BOILER_SENSORS = {
 }
 
 
+def _service_data(value):
+    """A service call's data and target as one dict, or None when they cannot be read.
+
+    Either may be a template for the whole mapping, which says nothing about its contents.
+    """
+    parts = [value.get("data") or {}, value.get("target") or {}]
+    if not all(isinstance(part, dict) for part in parts):
+        return None
+    return {**parts[0], **parts[1]}
+
+
 class Controls:
     def __init__(self, hass, entry, heating):
         self.hass, self.entry, self.heating = hass, entry, heating
         self.config = heating.config.get("control")
         self.rooms = {}
+        self.hub = None
         self.boiler = None
         self.away = None
         self.spread = Spread()
@@ -83,6 +97,8 @@ class Controls:
         self.status = "not_imported"
         self.entities = {}
         self.system_mode = SystemModeGate(hass)
+        # Per automation or script: its configuration and which targets it may write.
+        self._scanned = {}
 
     def passive_reason(self, now=None):
         """Why the integration must stand down (the Evohome controller is away or off), or None.
@@ -220,7 +236,9 @@ class Controls:
                 store,
                 config={**spec["config"], CONF_RUN_INTERVAL: room_check},
                 state_reader=self.heating.telemetry.get,
-                write_guard=lambda rid=room_id: self.can_write(rid),
+                write_guard=lambda safe, rid=room_id: self.guard_reason(
+                    rid, passive=False, safe=safe
+                ),
                 journal=getattr(self.heating, "journal", None),
                 preheat_hint=lambda now, zone, goal, rid=room_id: self.preheat_hint(
                     rid, now, zone, goal
@@ -278,6 +296,7 @@ class Controls:
                 and d.state == "active"
                 and not d.preheating
             )
+            braking = d is not None and d.brake_cap_k is not None
             # How far below the target it is being driven to, for a room under control:
             # its pre-heat goal while it pre-heats, else its air target.
             short = None
@@ -291,7 +310,7 @@ class Controls:
             if counts and d.air_temp is not None:
                 goal = d.preheat_setpoint if d.preheating else d.air_setpoint
                 short = None if goal is None else goal - d.air_temp
-            rooms.append(SpreadRoom(room_id, error, valve, rated, eligible, short))
+            rooms.append(SpreadRoom(room_id, error, valve, rated, eligible, short, braking))
         return rooms
 
     def spread_lift(self, room_id, now):
@@ -366,12 +385,16 @@ class Controls:
             if e.disabled_by is None or e.state not in (ConfigEntryState.NOT_LOADED,)
         ]
 
-    def guard_reason(self, scope, *, passive=True):
+    def guard_reason(self, scope, *, passive=True, safe=False):
         """Why this actuator may not be written (or a mode activated), or None.
 
         ``passive`` adds the Evohome away/off stand-down. The actuators' own write gate and a
         mode change leave it out: the room policy and the boiler handle it themselves, so
-        that a held override can still be released and a held setting restored.
+        that a held override can still be released and a held setting restored. ``safe`` is
+        for a room's release and its open-window setback, which are right whatever the room
+        reads: they need the thermostat, not the room sensor, the survey or the schedule.
+
+        Asking changes nothing: this runs for every status attribute as well as every write.
         """
         if not self.ready or self.closed:
             return "control setup or shutdown in progress"
@@ -387,23 +410,29 @@ class Controls:
             return reason
         if scope != "boiler":
             c = self.rooms[scope]
-            if c.geometry is None:
+            if c.geometry is None and not safe:
                 return "room survey unavailable"
             now = dt_util.utcnow()
             st = c._state(c._config.get("primary_climate"))
             if (
                 st is None
                 or st.state in ("unavailable", "unknown")
-                or not timedelta(0) <= now - st.last_reported <= timedelta(minutes=30)
+                or not timedelta(0) <= now - st.last_reported <= AIR_QUIET
             ):
                 return "thermostat missing or stale"
+            if safe:
+                return None
             air, air_source = c._air_temperature(c.geometry, [])
             if air is None:
                 return "room temperature unavailable"
             air_entity = air_source.removesuffix(".current_temperature")
-            if not self.device_reported(c, air_entity, now):
+            # Past the sensor watch's limit the thermostat has already taken over. Before it,
+            # a quiet sensor is still the room's while the thermostat bears its reading out.
+            if not self.device_reported(c, air_entity, now) and not c.quiet_reading_holds(
+                air, air_source
+            ):
                 return "room temperature stale"
-            if c._schedule().schedule_setpoint is None:
+            if c._schedule(record=False).schedule_setpoint is None:
                 return "schedule unavailable"
         return None
 
@@ -427,7 +456,9 @@ class Controls:
                 return False
             service = value.get("action", value.get("service"))
             if isinstance(service, str) and service in services:
-                data = {**value.get("data", {}), **value.get("target", {})}
+                data = _service_data(value)
+                if data is None:
+                    return True  # it may well be ours: a conflict, not an error
                 entities = data.get("entity_id")
                 if (
                     entities is None
@@ -443,7 +474,15 @@ class Controls:
             for entity in getattr(component, "entities", []):
                 if not entity.is_on:
                     continue
-                if writes(getattr(entity, "raw_config", {})):
+                # A configuration object is replaced, never edited, when it is reloaded, so
+                # the answer for one stands as long as the object does.
+                config = getattr(entity, "raw_config", None)
+                known = self._scanned.get(entity.entity_id)
+                if known is None or known[0] is not config:
+                    known = self._scanned[entity.entity_id] = (config, {})
+                if target not in known[1]:
+                    known[1][target] = writes(config)
+                if known[1][target]:
                     found.append(entity.entity_id)
         return found
 
@@ -495,7 +534,9 @@ class Controls:
                 return False
             service = value.get("action", value.get("service"))
             if isinstance(service, str) and service in DHW_SERVICES:
-                data = {**value.get("data", {}), **value.get("target", {})}
+                data = _service_data(value)
+                if data is None:
+                    return True
                 if data.get("entity_id") is None and data.get("device_id") is None:
                     return True
                 if targets(data.get("entity_id")) or (
@@ -527,7 +568,7 @@ class Controls:
         Battery sensors that only report on change stay silent while a room is steady;
         a recent humidity or battery report shows the device is still alive, so its
         unchanged temperature is current."""
-        limit = timedelta(minutes=30)
+        limit = AIR_QUIET
 
         def fresh(eid):
             st = c._state(eid)
@@ -558,6 +599,9 @@ class Controls:
         if not self.config:
             return
         self.hub.restore_complete = True
+        self.entry.async_on_unload(
+            async_listen_stop(self.hass, self._flush, EVENT_HOMEASSISTANT_FINAL_WRITE)
+        )
         self.cycle_watch.start(self.config["boiler"]["config"])
         for c in self.rooms.values():
             c.mark_restore_complete()
@@ -575,6 +619,7 @@ class Controls:
                 "occupancy_enabled",
                 "sensor_match_enabled",
                 "predictive_maintenance_enabled",
+                "predictive_braking_enabled",
             ):
                 value = self.settings.get("flags", {}).get(f"{scope}:{key}")
                 if value is not None and hasattr(c, key):
@@ -857,7 +902,16 @@ class Controls:
         except Exception as err:  # noqa: BLE001 - monitoring must not break the report
             return {"status": "error", "last_error": f"{type(err).__name__}: {err}"}
 
+    async def _flush(self, _event=None):
+        """Write what the rooms and the house have learnt since their last save."""
+        for save in [*(c.flush for c in self.rooms.values()), self.hub.async_save]:
+            try:
+                await save()
+            except Exception:  # noqa: BLE001 - one store must not keep the others from saving
+                _LOGGER.warning("Could not save room control data on stopping", exc_info=True)
+
     async def stop(self):
+        first = not self.closed
         self.cycle_watch.stop()
         self.closed = True
         self.ready = False
@@ -867,5 +921,8 @@ class Controls:
                 await c.async_shutdown()
                 async with c._cycle_lock:
                     pass
+        # Once only: this also runs as an unload callback, when the entry may be starting anew.
+        if first and self.config and self.hub is not None:
+            await self._flush()
         if self.config:
             self.hass.data.pop(DOMAIN, None)

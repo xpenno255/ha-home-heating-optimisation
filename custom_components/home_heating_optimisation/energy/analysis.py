@@ -1,5 +1,6 @@
 """Pure period grouping and comparability rules; never a savings number."""
 
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -9,6 +10,7 @@ from .const import (
     BUCKET_SECONDS,
     DEGREE_HOUR_BASE_C,
     DHW_SHARE_TOLERANCE_POINTS,
+    MAX_COUNTED_GAP_SECONDS,
     MIN_COVERAGE,
     MIN_MEDIUM_CONFIDENCE_DAYS,
     NO_SAVINGS_LIMITATION,
@@ -55,6 +57,12 @@ def group_days(buckets, timezone_name, slugs):
             if reading.get("kwh") is not None and reading.get("quality") in METERED_QUALITIES:
                 day["kwh"][slug] += reading["kwh"]
                 day["metered_buckets"][slug] += 1
+            elif (
+                reading.get("quality") == "gap"
+                and reading.get("kwh") is not None
+                and reading.get("gap_seconds", math.inf) <= MAX_COUNTED_GAP_SECONDS
+            ):
+                day["kwh"][slug] += reading["kwh"]
             if reading.get("quality") in ("reset", "rollover"):
                 day["reset_count"] += 1
             if reading.get("source_changed"):

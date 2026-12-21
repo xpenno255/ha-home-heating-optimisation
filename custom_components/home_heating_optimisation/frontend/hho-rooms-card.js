@@ -20,7 +20,11 @@ const STATES = {
   off: "Off",
   shadow: "Shadow",
   no_data: "Waiting for data",
+  failed: "Not controlled",
 };
+// The sensor publishes at least every 5 minutes while the rooms are being checked, even when
+// no figure changed, so two missed turns mean the figures have stopped.
+const STALE_MS = 10 * 60 * 1000;
 
 const FLAME =
   '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c1 4 6 6.5 6 12a6 6 0 0 1-12 0c0-3 2-5 3-7 .8 1.6 1.4 2.6 2 3 0-3 1-6 1-8z"/></svg>';
@@ -126,12 +130,17 @@ class HhoRoomsCard extends HTMLElement {
     const label = this.shadowRoot?.querySelector(".freshness");
     if (!label) return;
     const updated = Date.parse(this._last?.last_updated);
-    label.hidden = !Number.isFinite(updated);
+    label.hidden = !Number.isFinite(updated) || !this._running();
     if (label.hidden) return;
-    const stale = Date.now() - updated > 10 * 60 * 1000;
+    const stale = Date.now() - updated > STALE_MS;
     label.classList.toggle("stale", stale);
     label.textContent = `Updated ${this._time(this._last.last_updated)}${stale ? " · stale" : ""}`;
     label.title = `Last entity update: ${new Date(updated).toLocaleString(this._hass?.locale?.language || undefined)}${stale ? "; more than 10 minutes ago" : ""}`;
+  }
+
+  /* False while the integration is unloaded or starting: its sensor has no figures then. */
+  _running() {
+    return Array.isArray(this._last?.attributes?.rooms);
   }
 
   _open(event) {
@@ -251,7 +260,7 @@ class HhoRoomsCard extends HTMLElement {
       <div class="evo"><span title="Target written to the Evohome zone: HHO target, sensor-match offset and overdrive or heat-spreading lift">Evohome told <b>${fmt(r.evohome)}°</b></span><span class="evo-drive">${pushLabel}<span class="od ${odc}" title="${esc(pushWhy)}">${ods}</span></span></div>
       <div class="valve${quietValve ? " zero" : ""}"><span>Valve</span><div class="meter"><i style="width:${demand}%"></i></div><b>${hasDemand ? `${Number(r.demand)}%` : "–"}</b></div>
       ${preText ? `<div class="pre">${CLOCK}<span>${esc(preText)}</span></div>` : ""}
-      ${r.sensor_note ? `<div class="pre warn" title="The sensor this room is controlled from. While it is silent the thermostat's own reading stands in.">${ALERT}<span>${esc(r.sensor_note)}</span></div>` : ""}
+      ${r.sensor_note ? `<div class="pre warn">${ALERT}<span>${esc(r.sensor_note)}</span></div>` : ""}
     </div>`;
   }
 
@@ -331,6 +340,8 @@ class HhoRoomsCard extends HTMLElement {
     const cols = Number.isInteger(columns) && columns > 0 ? `style="--cols:${columns}"` : "";
     const body = !state
       ? `<div class="empty">Entity ${esc(this._config.entity)} not found. Is Home Heating Optimisation 0.20 or later installed?</div>`
+      : !this._running()
+      ? `<div class="empty">No figures: Home Heating Optimisation is not running.</div>`
       : `<div class="grid" ${cols}>${rooms.map((r) => this._room(r)).join("")}${hw}</div>`;
     this.shadowRoot.innerHTML = `<style>${STYLE}</style><ha-card>
       <div class="head">

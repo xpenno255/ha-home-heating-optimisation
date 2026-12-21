@@ -1,5 +1,6 @@
 """One system with explicit room and measured-system mappings."""
 
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -225,6 +226,14 @@ class MappingFlow:
             for e in values
         )
 
+    def rename_controller(self, old, name):
+        """A room renamed here is renamed on its controller, the card and the reports too."""
+        control = self.pending.get("control") or {}
+        if name != old.get("name") and old.get("id") in control.get("rooms", {}):
+            control = deepcopy(dict(control))
+            control["rooms"][old["id"]]["config"]["name"] = name
+            self.pending["control"] = control
+
     async def async_step_room(self, user_input=None):
         zone = self.zones[self.room_index]
         old = next((r for r in self.current.get("rooms", []) if r["climate"] == zone), {})
@@ -262,6 +271,7 @@ class MappingFlow:
                         **{k: user_input.get(k) or None for k in ROOM_INTENT},
                     }
                 )
+                self.rename_controller(old, self.pending["rooms"][-1]["name"])
                 self.room_index += 1
                 if self.room_index < len(self.zones):
                     return await self.async_step_room()
@@ -610,7 +620,6 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
             ("flow_max", BOILER_DEFAULTS["flow_max"], 25, 90),
             ("dhw_flow_min", BOILER_DEFAULTS["dhw_flow_min"], 30, 90),
             ("dhw_flow_max", BOILER_DEFAULTS["dhw_flow_max"], 35, 90),
-            ("dhw_return_ceiling", BOILER_DEFAULTS["dhw_return_ceiling"], 20, 80),
             ("min_hold_minutes", BOILER_DEFAULTS["min_hold_minutes"], 0, 120),
             ("manual_hold_minutes", BOILER_DEFAULTS["manual_hold_minutes"], 0, 1440),
             ("dhw_target", BOILER_DEFAULTS["dhw_target"], 35, 80),

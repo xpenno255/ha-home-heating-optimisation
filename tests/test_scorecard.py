@@ -1,5 +1,6 @@
 """Daily scorecard: pure day arithmetic and the collector wired into a running entry."""
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from custom_components.home_heating_optimisation.scorecard.core import (
     note_arrival,
     progress_arrivals,
     restore_day,
+    with_expected_gas,
 )
 from custom_components.home_heating_optimisation.scorecard.sensor import ENTITY_ID
 from tests.control.test_runtime import controlled as controlled  # noqa: F401 - fixture
@@ -178,8 +180,10 @@ async def test_collector_samples_rolls_the_day_and_reports(hass, controlled, sou
         await card.sample()
     today = card.today()
     assert today["date"] == "2026-11-10" and today["gas_counter_kwh"] == pytest.approx(1.5)
-    assert today["gas_source"] == "meter" and today["gas_kwh"] == pytest.approx(1.2)
-    assert today["counter_to_meter"] == pytest.approx(1.25)
+    # Six minutes of the day seen: the meter's figure is no figure for the day.
+    assert today["gas_meter_kwh"] == pytest.approx(1.2)
+    assert today["gas_meter_coverage"] == pytest.approx(6 / 1435, abs=1e-3)
+    assert today["gas_source"] == "boiler_counter" and today["gas_kwh"] == pytest.approx(1.5)
     assert today["coverage"] == pytest.approx(6 / 1440, abs=1e-3)
     assert "study" in today["rooms"] and today["burner"]["starts"] == 0
     freezer.move_to(datetime(2026, 11, 11, 0, 1, tzinfo=timezone.utc))
@@ -189,8 +193,10 @@ async def test_collector_samples_rolls_the_day_and_reports(hass, controlled, sou
     assert card.today()["date"] == "2026-11-11"
     state = hass.states.get(ENTITY_ID)
     assert state is not None and state.attributes["date"] == "2026-11-10"
-    assert state.attributes["gas_kwh"] == pytest.approx(1.2)
-    assert state.attributes["gas_source"] == "meter"
+    assert state.attributes["gas_kwh"] == pytest.approx(1.5)
+    assert state.attributes["gas_source"] == "boiler_counter"
+    assert state.attributes["gas_expected_kwh"] is None
+    assert state.attributes["gas_fit"] == "not enough data"
     assert "rooms" not in state.attributes["days"][0]
     response = await hass.services.async_call(
         "home_heating_optimisation",
@@ -216,6 +222,125 @@ async def test_collector_samples_rolls_the_day_and_reports(hass, controlled, sou
     hass.states.async_set("sensor.supplier_gas", 560.4, {"unit_of_measurement": "kWh"})
     await again.sample()
     assert again.current["gas_meter"] == pytest.approx(0.4)
+
+
+def seen_day(hours, *, outdoor=5.5, meter=None, missed=False):
+    """A day with only ``hours`` of it seen, its counters running on through the rest."""
+    day = empty_day("2026-11-12")
+    for _ in range(hours * 12):
+        add_sample(day, 5, boiler={"outdoor": outdoor}, rooms={}, meter_live=True)
+    add_gas(day, 72.0, dhw=False, split=True)
+    add_meter_gas(day, meter if meter is not None else 72.0)
+    day["meter_missed"] = missed
+    return finalise(day, None, 1440)
+
+
+def test_an_outage_is_not_full_coverage():
+    row = seen_day(18, meter=54.0)  # the meter's gas over six hours without us is missing
+    assert row["gas_meter_coverage"] == 0.75 and row["gas_source"] == "boiler_counter"
+    assert row["gas_kwh"] == 72.0
+    # Its weather stands for the whole day, as the gas does.
+    assert row["degree_days"] == 10.0 and row["heating_kwh_per_degree_day"] == 7.2
+    # With less than that seen, no ratio.
+    row = seen_day(12)
+    assert row["degree_days"] == 5.0 and row["heating_kwh_per_degree_day"] is None
+    # A short gap can still cost a reading, which then leaves gas out.
+    assert seen_day(22)["gas_source"] == "meter"
+    assert seen_day(22, meter=66.0, missed=True)["gas_source"] == "boiler_counter"
+
+
+def finished(index, degree_days, gas, **extra):
+    date = (datetime(2026, 11, 1) + timedelta(days=index)).date().isoformat()
+    row = {"date": date, "degree_days": degree_days, "gas_heating_kwh": gas, "coverage": 1.0}
+    return {**row, **extra}
+
+
+def test_expected_gas_comes_from_the_houses_own_recent_days():
+    days = [finished(i, 5.0 + i % 8, 20.0 + 6.0 * (5.0 + i % 8)) for i in range(20)]
+    row = with_expected_gas(finished(20, 10.0, 90.0), days)
+    assert row["gas_expected_kwh"] == 80.0 and row["gas_vs_expected_kwh"] == 10.0
+    fit = row["gas_fit"]
+    assert fit["status"] == "ok" and fit["days"] == 20 and fit["kwh_per_degree_day"] == 6.0
+    # Neither the day itself nor later ones, partial days or days stood down are learnt from.
+    odd = [
+        finished(20, 10.0, 900.0),
+        finished(21, 10.0, 900.0),
+        finished(3, 9.0, 900.0, coverage=0.5),
+        finished(4, 9.0, 0.0, passive_hours=5.0),
+        finished(5, None, 50.0),
+    ]
+    assert with_expected_gas(finished(20, 10.0, 90.0), days + odd) == row
+    # A day whose own gas is unknown still has an expectation; one hardly seen has none.
+    assert with_expected_gas(finished(20, 10.0, None), days)["gas_vs_expected_kwh"] is None
+    assert (
+        with_expected_gas(finished(20, 10.0, 9.0, coverage=0.4), days)["gas_expected_kwh"] is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("days", "status"),
+    [
+        ([finished(i, 5.0 + i % 8, 60.0) for i in range(13)], "not enough data"),
+        ([finished(i, 8.0 + i % 3, 60.0) for i in range(20)], "weather too alike"),
+        (
+            [finished(i, 5.0 + i % 8, 90.0 - i % 8) for i in range(20)],
+            "gas does not follow the weather",
+        ),
+    ],
+)
+def test_no_expected_gas_without_grounds_for_it(days, status):
+    row = with_expected_gas(finished(20, 10.0, 90.0), days)
+    assert row["gas_fit"]["status"] == status
+    assert row["gas_expected_kwh"] is None and row["gas_vs_expected_kwh"] is None
+
+
+def test_comfort_is_split_into_not_short_and_over():
+    day = empty_day("2026-11-11")
+    # Minutes counted before the split was: they must not dilute it.
+    day["rooms"]["study"] = {"name": "Study", "minutes": 100.0, "within": 100.0}
+    day = restore_day(day)
+    for air, times in ((19.0, 5), (18.7, 1), (18.6, 2), (19.3, 1), (19.4, 1)):
+        for _ in range(times):
+            add_sample(day, 5, boiler=None, rooms={"study": room(air, 19.0)})
+    row = finalise(day)
+    assert row["comfort_not_short"] == 0.8 and row["comfort_over"] == 0.1
+    assert row["comfort_within"] == pytest.approx(135 / 150, abs=1e-3)
+    assert row["rooms"]["study"]["not_short"] == 0.8 and row["rooms"]["study"]["over"] == 0.1
+
+
+async def test_the_day_under_way_is_saved_without_the_finished_ones(
+    hass, hass_storage, monkeypatch
+):
+    # The stand-in for the disk leaves no file to look at: take every write as done.
+    stamps = iter(range(1000))
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.scorecard.coordinator.file_stamp",
+        lambda path: next(stamps),
+    )
+    entry = SimpleNamespace(entry_id="test")
+    heating = SimpleNamespace(config={}, controls=None, telemetry={})
+    card = Scorecard(hass, entry, heating)
+    await card.initialise()
+    card.days = [finished(0, 5.0, 50.0)]
+    await card._save()
+    key = "home_heating_optimisation.test.scorecard"
+    full = deepcopy(hass_storage[key])
+    for _ in range(20):
+        await card.sample()
+    card.current["minutes"] = 20.0
+    await card._save(full=False)
+    assert hass_storage[key] == full  # the finished days were not written again
+    again = Scorecard(hass, entry, heating)
+    await again.initialise()
+    assert again.current == card.current and again.days == card.days
+    # Back on 0.40 for a while, which keeps the day in the full file: the later is taken.
+    hass_storage[key]["data"]["current"] = {**card.current, "minutes": 60.0}
+    again = Scorecard(hass, entry, heating)
+    await again.initialise()
+    assert again.current["minutes"] == 60.0
+    # The full file still holds all that version reads.
+    await again._save()
+    assert set(hass_storage[key]["data"]) == {"days", "current", "meter", "billing"}
 
 
 async def test_options_flow_stores_the_billing_meter(hass, config, sources):
@@ -412,3 +537,39 @@ async def test_options_flow_stores_the_globe(hass, controlled, sources):  # noqa
     assert (await submit({}))["type"] == "create_entry"
     await hass.async_block_till_done()
     assert effective_config(entry)["scorecard"] == {}
+
+
+async def test_a_finished_day_is_written_until_it_is_on_disk(hass, hass_storage, monkeypatch):
+    stamps = [1, 1]  # the first write fails without a word, as Store does
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.scorecard.coordinator.file_stamp",
+        lambda path: stamps.pop(0),
+    )
+    heating = SimpleNamespace(config={}, controls=None, telemetry={})
+    card = Scorecard(hass, SimpleNamespace(entry_id="test"), heating)
+    await card.initialise()
+    card.days = [finished(0, 5.0, 50.0)]
+    key = "home_heating_optimisation.test.scorecard"
+    await card._save()
+    hass_storage.pop(key)
+    stamps[:] = [1, 2]
+    await card._save(full=False)  # an ordinary save of the day under way
+    assert hass_storage[key]["data"]["days"] == card.days
+    hass_storage.pop(key)
+    await card._save(full=False)
+    assert key not in hass_storage
+
+
+async def test_the_scorecard_is_saved_when_home_assistant_stops(hass, monkeypatch):
+    heating = SimpleNamespace(config={}, controls=None, telemetry={})
+    card = Scorecard(hass, SimpleNamespace(entry_id="test"), heating)
+    saves = []
+
+    async def save(full=True):
+        saves.append(full)
+
+    monkeypatch.setattr(card, "_save", save)
+    card.start()
+    hass.bus.async_fire("homeassistant_stop")
+    await hass.async_block_till_done()
+    assert saves == [True] and card._unsub is None

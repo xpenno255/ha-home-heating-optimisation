@@ -17,6 +17,11 @@ from .store import OTStore
 
 _LOGGER = logging.getLogger(__name__)
 
+# What a room or the house learns between commands is written at most this often: it moves
+# every minute and losing a few minutes of it in a crash costs nothing. Commands and
+# overrides are written at once, and everything on unload and when Home Assistant stops.
+SAVE_EVERY_S = 5 * 60
+
 
 @dataclass
 class OTHubData:
@@ -43,6 +48,7 @@ class OTHubData:
     _day: date | None = field(default=None, repr=False)
     _day_sum: float = field(default=0.0, repr=False)
     _day_n: int = field(default=0, repr=False)
+    _saved_at: datetime | None = field(default=None, repr=False)
 
     # ------------------------------------------------------------------
     def add_listener(self, cb) -> None:
@@ -156,6 +162,15 @@ class OTHubData:
         """True once enough full days are in the mean to trust an adaptive shift."""
         return self.running_mean is not None and self.days_completed >= self.MIN_DAYS_FOR_ADAPTIVE
 
-    async def async_save(self) -> None:
-        if self.store is not None:
-            await self.store.async_save()
+    async def async_save(self, now: datetime | None = None) -> None:
+        """Write the store; with ``now``, only when the last write is long enough ago."""
+        if self.store is None:
+            return
+        if now is not None:
+            if (
+                self._saved_at is not None
+                and 0 <= (now - self._saved_at).total_seconds() < SAVE_EVERY_S
+            ):
+                return
+            self._saved_at = now
+        await self.store.async_save()

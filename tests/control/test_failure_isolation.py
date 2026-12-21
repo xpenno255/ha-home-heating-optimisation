@@ -40,7 +40,7 @@ async def test_history_write_failure_does_not_change_control_ownership(hass, con
         entry, controls, calls = await start(hass, controlled)
     await handover(controls)
     history = entry.runtime_data.analytics
-    with patch.object(history.store.backend, "async_save", side_effect=OSError("disk full")):
+    with patch.object(history.store.segments, "append", side_effect=OSError("disk full")):
         # History retains observations in memory, with control persistence unaffected.
         await history.refresh()
     assert history.store.status == "save_failed"

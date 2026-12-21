@@ -22,7 +22,7 @@ from .const import (
     MIN_MATCHES,
     TARGET_HOLD_SECONDS,
 )
-from .observations import number
+from .observations import number, wanted
 
 
 @dataclass
@@ -134,7 +134,8 @@ def _episodes(observations, zone, tolerance, horizon):
             and previous_z.get("active") is not None
             and previous_z.get("demand_valid_until", previous_z.get("valid_until", t)) >= t
         )
-        target_changed = continuous and abs(z["target"] - previous_z["target"]) > 0.05
+        target = wanted(z)[0]
+        target_changed = continuous and abs(target - wanted(previous_z)[0]) > 0.05
         if current and (not continuous or target_changed):
             current["outcome"] = "target_changed" if target_changed else "missing_data"
             episodes.append(current)
@@ -142,13 +143,13 @@ def _episodes(observations, zone, tolerance, horizon):
         if not valid:
             previous = None
             continue
-        deficit = z["target"] - z["temperature"]
+        deficit = target - z["temperature"]
         trigger = (
             not continuous
             or target_changed
             or not demand_continuous
             or previous_z.get("active") is False
-            or previous_z.get("temperature", -100) >= z["target"] - tolerance
+            or previous_z.get("temperature", -100) >= target - tolerance
         )
         if (
             current is None
@@ -158,7 +159,7 @@ def _episodes(observations, zone, tolerance, horizon):
         ):
             current = {
                 "start": t,
-                "target": z["target"],
+                "target": target,
                 "start_temp": z["temperature"],
                 "deficit": deficit,
                 "censored": not continuous or not demand_continuous,
@@ -385,7 +386,7 @@ def compute_analytics(
             recent += max(
                 0, min(right, z.get("change_valid_until", z.get("valid_until", left))) - left
             )
-            error = z["target"] - z["temperature"]
+            error = wanted(z)[0] - z["temperature"]
             band += duration if abs(error) <= tolerance + 1e-9 else 0
             deficit += max(0, error - tolerance) * duration / 3600
             overshoot += max(0, -error - tolerance) * duration / 3600
