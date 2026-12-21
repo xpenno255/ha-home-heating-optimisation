@@ -1,5 +1,8 @@
 # RAMSES schedule retrieval and gateway reliability: findings, 20 September 2026
 
+> Investigation notes from September 2026, kept for reference. They describe that
+> installation and those versions, not how HHO works today.
+
 Issue [#15](https://github.com/xpenno255/ha-home-heating-optimisation/issues/15). Read-only investigation of the live installation; no services were called, no devices rebooted, no state written. Identifiers are replaced by `<controller>`, `<gateway-a>`, `<gateway-b>`.
 
 ## Component versions

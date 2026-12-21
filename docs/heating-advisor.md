@@ -1,9 +1,9 @@
-# Heating Advisor (0.5.2)
+# Heating Advisor
 
 The optional advisor produces daily summaries, reviews of the configured historical
 window, and investigations. It does not change heating settings. Every task selects
 an existing Home Assistant **AI Task** profile. Conversation agents are not supported
-in this first version because they can carry unrelated context and tools.
+because they can carry unrelated context and tools.
 
 ## Configure a provider profile
 
@@ -38,8 +38,7 @@ to another provider. A provider configuration change can affect subsequent revie
 
 ## Enable and run
 
-Integration options now offer **Room, system and survey mappings** or **Heating
-Advisor**, so AI settings can be changed without repeating room configuration.
+AI settings are in the integration options under **Heating Advisor**.
 Enable historical analytics first. Select profiles independently for daily summary,
 weekly review and investigation. Enabling the advisor authorises sending its selected
 evidence to those profiles; choosing a cloud profile sends that data to its provider.
@@ -64,9 +63,9 @@ response_variable: heating_reports
 The list includes the latest 20 reports and available profile settings. Supply a
 `report_id` to retrieve that report's exact evidence, hash and prompt version.
 The **Advisor status** sensor exposes status/count/timestamp only. Full report text
-stays out of entity attributes and downloadable diagnostics. Conversational
-follow-ups remain later work; the reader and notifications below were added in
-September 2026 (issue #18).
+stays out of entity attributes and downloadable diagnostics. The
+latest report can be read in full with the action below, and
+[follow-up questions](#follow-up-questions) can be asked about any retained report.
 
 ## Reading reports
 
@@ -121,11 +120,8 @@ notify service, timeout) are logged at warning level and shown as `notify_status
 on the Advisor status sensor; they never affect the review result or heating
 control. When a journal is enabled, each retained report also records an
 `advisor_report` event with the report ID, task, profile name and finding count.
-stays out of entity attributes and downloadable diagnostics. A dashboard reader and
-notifications are later work; actions provide the initial report access and can be
-used by your own automations. Bounded follow-up questions are described below.
 
-## Follow-up questions (added 20 September 2026)
+## Follow-up questions
 
 A follow-up is one more bounded AI Task call about a report you already have. It is
 not a conversation agent: the model gets no tools, no device access and no control
@@ -181,7 +177,8 @@ each task once during that hour, with a one-minute minimum gap between calls. It
 can catch up after a restart within the same hour; missed hours are not replayed.
 Persisted scheduled dates prevent duplicate calls after a restart or daylight-saving
 clock repetition. Unavailable prerequisites can be checked again during the hour,
-but a started provider call is never automatically retried.
+but a review that has started is not repeated that day: not after a failed provider call,
+and not when its evidence is too large to send.
 
 The default cap is four attempted calls in a rolling 24 hours, including failed calls;
 options allow 1–12. The attempt is saved before contacting the provider. This is a
@@ -241,7 +238,7 @@ and outputs; integration diagnostics omit them.
 
 ## Recommendation decisions and outcomes
 
-Added 20 September 2026 (issue #20). Each finding of a stored report becomes one
+Each finding of a stored report becomes one
 `proposed` recommendation with a stable ID (`sha1(report_id + finding index)[:16]`)
 linked to the report ID, evidence hash, prompt version, profile name/model and a
 scope of cited room IDs (or `system`). The workflow records explicit owner decisions
@@ -267,7 +264,8 @@ Services (all response-capable, none touch controls):
   over an explicit `window_start`/`window_end`, optional `note`. No-change and
   inconclusive/failed outcomes are retained like any other.
 - `get_recommendations` — lists retained recommendations with filters `state`,
-  `report_id`, `room_id`. Private notes are stripped unless `include_private: true`.
+  `report_id`, `room_id`. Private notes are stripped unless
+  `include_private: true`, which only an administrator may ask for.
 
 Follow-up eligibility is assessed for applied recommendations and returned with each
 one as `eligibility: {eligible, reasons, unknown, evidence_type: "association"}`.
@@ -287,21 +285,15 @@ A failed save keeps the decision in memory and reports `save_failed`. The
 with per-state counts, the latest ID and the eligible-for-evaluation count; no
 recommendation text or notes appear in entity attributes or diagnostics.
 
-## Bounded trials
-
-A retained recommendation can be followed by an explicitly approved, bounded trial of
-one allowlisted tuning parameter (`propose_trial` with `recommendation_id`). The advisor
-never creates, approves or starts a trial; see [Bounded heating trials](bounded-trials.md).
-
-## Initial local-model evaluation
+## Local-model evaluation (September 2026)
 
 The installed `gemma-4-26b-a4b` endpoint returned structured reports in approximately
-13 seconds in the initial live trial. Its 16,384-token context limit required compact
+13 seconds in the first live test. Its 16,384-token context limit required compact
 survey evidence and a 1,500-token output allowance through Home Assistant. The direct generation schema
 uses arrays of allowed references without `uniqueItems`, which this server's grammar
 backend rejects when using a multiple-select selector through the generic service.
 
-The trial also produced unsupported causal explanations, invented reference paths,
+It also produced unsupported causal explanations, invented reference paths,
 and some irrelevant follow-up checks. Explicit definitions improved the summaries;
 reference constraints and validation reject unknown IDs. Existing IDs can still be
 cited incorrectly, and a plausible suggestion can still be irrelevant. Treat Gemma
@@ -327,7 +319,7 @@ Home Assistant is a separate step. No retries or response editing were used.
 
 All six responses passed format/reference validation, but all contained unsupported
 or over-broad interpretations. Sonnet handled several metric distinctions better
-in this small trial but still miscounted available duty values. Haiku invented
+in this small test but still miscounted available duty values. Haiku invented
 an observation count and a causal role for shadow mode. Gemma again linked matched
 comparison eligibility to recovery/rate validity. This is a profile comparison on
 one evidence snapshot, not a general model ranking or a reliable optimisation
