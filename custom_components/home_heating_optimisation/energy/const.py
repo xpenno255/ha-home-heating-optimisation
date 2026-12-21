@@ -18,6 +18,9 @@ DHW_SHARE_TOLERANCE_POINTS = 15
 ALLOCATION_UNKNOWN_SOFT_LIMIT = 0.3
 MIN_MEDIUM_CONFIDENCE_DAYS = 3
 GAP_FACTOR = 1.5
+# Energy metered over a gap up to this long counts in the day's total; over a longer one
+# it cannot be placed on a day.
+MAX_COUNTED_GAP_SECONDS = 3600
 QUALITIES = ("ok", "reset", "rollover", "gap", "unit_unknown", "missing")
 ALLOCATIONS = ("heating", "dhw", "idle", "unknown")
 INTERVENTION_KINDS = frozenset(
