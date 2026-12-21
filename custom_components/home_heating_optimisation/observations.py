@@ -29,6 +29,8 @@ class RoomObservation:
     demand: Reading
     deficit: float | None
     enabled: bool | None
+    # What HHO is working to in this room (see ``control_goals``); None when not controlling it.
+    goal: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,37 @@ def read(
     return result(value, "ok")
 
 
-def make_snapshot(states: dict[str, State], config: dict[str, Any], now, climate_unit):
+def control_goals(controls):
+    """What each room HHO is controlling should read on its own sensor, by room id.
+
+    ``air_goal`` is the comfort target (the next period's while pre-heating). Pushes on the
+    zone setpoint are left out of it, and a zone setpoint HHO did not choose is put in the
+    room sensor's terms. Rooms that are off, in shadow or without data have no entry.
+    """
+    goals = {}
+    for room_id, c in (getattr(controls, "rooms", None) or {}).items():
+        d = c.data
+        if d is None or c.mode != "active":
+            continue
+        if d.state == "preheat" and d.preheating:
+            goal = d.preheat_setpoint
+        elif d.state == "active":
+            goal = d.air_setpoint
+        elif d.state in ("manual", "window_open", "outside_window", "preheat"):
+            goal = None if d.zone_setpoint is None else d.zone_setpoint + d.sensor_offset_k
+        else:
+            goal = None
+        if goal is None or not math.isfinite(goal):
+            continue
+        goals[room_id] = {
+            "air_goal": round(goal, 2),
+            "schedule_setpoint": d.schedule_setpoint,
+            "preheating": bool(d.preheating),
+        }
+    return goals
+
+
+def make_snapshot(states: dict[str, State], config: dict[str, Any], now, climate_unit, goals=None):
     rooms = []
     for room in config["rooms"]:
         zone = room["climate"]
@@ -141,10 +173,12 @@ def make_snapshot(states: dict[str, State], config: dict[str, Any], now, climate
             else state.state != "off"
         )
         deficit = None
-        if enabled and air.value is not None and target.value is not None:
-            deficit = round(max(0.0, target.value - air.value), 3)
+        goal = (goals or {}).get(room["id"])
+        wanted = goal["air_goal"] if goal else target.value
+        if enabled and air.value is not None and wanted is not None:
+            deficit = round(max(0.0, wanted - air.value), 3)
         rooms.append(
-            RoomObservation(room["id"], room["name"], air, target, demand, deficit, enabled)
+            RoomObservation(room["id"], room["name"], air, target, demand, deficit, enabled, goal)
         )
     system = {
         key: read(states, config.get(key), now, kind=spec.kind, max_age=spec.max_age)
@@ -160,7 +194,11 @@ def make_snapshot(states: dict[str, State], config: dict[str, Any], now, climate
 def watched_entities(config):
     entities = {config[k] for k in SYSTEM_SOURCES if config.get(k)}
     for room in config["rooms"]:
-        entities.update(room[k] for k in ("climate", "air_sensor", "demand_sensor") if room.get(k))
+        entities.update(
+            room[k]
+            for k in ("climate", "air_sensor", "demand_sensor", "air_goal_sensor")
+            if room.get(k)
+        )
     if config.get("boiler_decision_sensor"):
         entities.add(config["boiler_decision_sensor"])
     for room in config["rooms"]:

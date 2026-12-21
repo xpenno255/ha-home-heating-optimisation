@@ -75,8 +75,12 @@ class HeatingEntity(CoordinatorEntity):
                 else None,
             }
         if self.key == "deficit":
+            # The goal is kept in Recorder with these, which is where the heating history
+            # and the warm-up learning read it from.
             return {
-                "definition": "positive commanded air target minus measured air, when enabled",
+                "definition": "how far measured air is below the room's air goal (the zone "
+                "setpoint where HHO is not controlling the room), when enabled",
+                **(self.room.goal or {}),
                 "air_quality": self.room.air.quality,
                 "target_quality": self.room.target.quality,
                 "room_enabled": self.room.enabled,

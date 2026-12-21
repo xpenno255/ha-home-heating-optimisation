@@ -64,8 +64,11 @@ def point(minute, temp, target=20, zone="z", outdoor=5.0, supply=45.0, active=Fa
 
 
 def warmup(start, t0, goal, minutes, outdoor=5.0, supply=45.0, hold=30, zone="z", low=16.0):
-    """Observations every 5 minutes: target steps up at ``start`` and the room follows it."""
-    points = [point(start - 5, t0, low, zone, outdoor, supply)]
+    """Observations every 5 minutes: target steps up at ``start`` and the room follows it.
+
+    Steady readings lead in, since a rise straight after a gap in the data is not learnt from.
+    """
+    points = [point(start - m, t0, low, zone, outdoor, supply) for m in range(40, 0, -5)]
     for m in range(0, int(minutes) + hold + 1, 5):
         temp = t0 + (goal - t0) * min(1.0, m / minutes)
         points.append(point(start + m, temp, goal, zone, outdoor, supply, active=m < minutes))
@@ -125,6 +128,7 @@ def test_legacy_scores_are_left_out_of_the_rolling_figures():
         "scored": 1,
         "median_model_error_min": 7.0,
         "median_evohome_lateness_min": 20.0,
+        "median_hho_lateness_min": None,
     }
 
 

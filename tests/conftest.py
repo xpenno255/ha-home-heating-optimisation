@@ -45,3 +45,13 @@ def sources(hass):
         )
     hass.states.async_set("binary_sensor.heating", "on")
     hass.states.async_set("binary_sensor.dhw", "off")
+
+
+@pytest.fixture(autouse=True)
+def segment_files(tmp_path, monkeypatch):
+    """The daily files are real files: keep each test's own to itself."""
+    root = tmp_path / "segments"
+    monkeypatch.setattr(
+        "custom_components.home_heating_optimisation.segments.storage_root", lambda hass: root
+    )
+    return root

@@ -577,39 +577,6 @@
       "input_availability": {
         "name": "Input availability"
       },
-      "analytics_coverage": {
-        "name": "{room} temperature and target coverage"
-      },
-      "analytics_demand_coverage": {
-        "name": "{room} demand coverage"
-      },
-      "analytics_within_band": {
-        "name": "{room} time in commanded comfort band"
-      },
-      "analytics_duty_cycle": {
-        "name": "{room} demand active share"
-      },
-      "analytics_deficit_degree_hours": {
-        "name": "{room} deficit degree hours"
-      },
-      "analytics_overshoot_degree_hours": {
-        "name": "{room} overshoot degree hours"
-      },
-      "analytics_heating_rate_avg": {
-        "name": "{room} observed warm-up rate"
-      },
-      "analytics_time_to_setpoint_avg": {
-        "name": "{room} successful recovery time"
-      },
-      "analytics_setpoint_achievement": {
-        "name": "{room} recovery success"
-      },
-      "analytics_completed_recoveries": {
-        "name": "{room} scored recoveries"
-      },
-      "analytics_response_ratio": {
-        "name": "{room} matched concurrent response ratio"
-      },
       "analytics_status": {
         "name": "Historical analysis status"
       },

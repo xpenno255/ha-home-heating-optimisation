@@ -61,6 +61,16 @@ def number(value):
     return value if math.isfinite(value) else None
 
 
+def wanted(zone):
+    """``(target, True)`` for a zone's recorded air goal, else ``(zone setpoint, False)``.
+
+    The goal is what HHO wants the room's own sensor to read. The zone setpoint also holds
+    pushes, and in a sensor-matched room it is in the thermostat's terms.
+    """
+    goal = zone.get("goal")
+    return (goal, True) if isinstance(goal, (int, float)) else (zone.get("target"), False)
+
+
 def expiry(reading, age, now):
     return (
         reading.reported_at.timestamp() + age
@@ -84,6 +94,23 @@ def intent(states, entity):
         "unit": state.attributes.get("unit_of_measurement"),
         "updated_at": state.last_updated.isoformat(),
         "attributes": attrs,
+    }
+
+
+def recorded_goal(state):
+    """The air goal HHO was working to, from the room's deficit sensor; {} when none.
+
+    Read from the entity, live and in backfill alike, so Recorder can rebuild it.
+    """
+    if state is None or state.state == "unavailable":
+        return {}
+    goal = number(state.attributes.get("air_goal"))
+    if goal is None:
+        return {}
+    return {
+        "goal": goal,
+        "schedule": number(state.attributes.get("schedule_setpoint")),
+        "preheat": state.attributes.get("preheating") is True,
     }
 
 
@@ -123,6 +150,7 @@ def snapshot(states, at, config, climate_unit):
             "change_valid_until": expiry(air, ROOM_MAX_AGE, at),
             "demand_change_valid_until": expiry(demand, ROOM_MAX_AGE, at),
             "temperature_updated": air.reported_at.timestamp() if air.reported_at else None,
+            **recorded_goal(states.get(room.get("air_goal_sensor"))),
         }
         decisions[room["id"]] = {k: intent(states, room[k]) for k in ROOM_INTENT if room.get(k)}
     context, valid = {}, {}

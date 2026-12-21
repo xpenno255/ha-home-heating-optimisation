@@ -15,8 +15,10 @@ from custom_components.home_heating_optimisation.analytics.backfill import recon
 from custom_components.home_heating_optimisation.analytics.observations import snapshot
 from custom_components.home_heating_optimisation.analytics.store import (
     HistoryStore,
+    pack_history,
     source_signature,
-    unpack_history,
+    split_context,
+    validate_point,
 )
 from custom_components.home_heating_optimisation.const import DOMAIN
 from tests.test_integration import entity_id, setup
@@ -159,7 +161,13 @@ async def test_storage_roundtrip_mapping_eras_and_live_precedence(hass, config):
     renamed["rooms"][0]["air_sensor"] = "sensor.new"
     await restored.load(source_signature(renamed, "°C"))
     assert restored.observations == []
-    assert restored.previous_era["observations"] == store.observations
+    await restored.save()
+    [era] = [f for f in restored.segments.directory.glob("obs-*")]
+    assert era.name.startswith(restored._series("obs", signature))
+    assert restored.segments.read(restored._series("obs", signature), validate_point) == (
+        store.observations,
+        0,
+    )
     assert restored.adjustments == store.adjustments
 
 
@@ -168,30 +176,35 @@ async def test_unsupported_storage_is_preserved(hass, config):
     with (
         patch.object(store.backend, "async_load", AsyncMock(return_value={"schema": 999})),
         patch.object(store.backend, "async_save", AsyncMock()) as save,
+        patch.object(store.segments, "append") as append,
     ):
         await store.load(source_signature(config, "°C"))
         store.append(snapshot({}, BASE, config, "°C"))
         await store.save()
     assert store.status == "storage_read_only"
     save.assert_not_called()
+    append.assert_not_called()
 
 
 async def test_save_retry_and_mutation_during_save(hass, config):
     store = HistoryStore(hass, "test")
     await store.load(source_signature(config, "°C"))
-    with patch.object(store.backend, "async_save", AsyncMock(side_effect=OSError("disk full"))):
+    store.append({**snapshot({}, BASE, config, "°C"), "time": BASE.timestamp() - 60})
+    with patch.object(store.segments, "append", side_effect=OSError("disk full")):
         await store.save()
     assert store.status == "save_failed"
     saved = []
+    write = store.segments.append
 
-    async def saving(data):
-        saved.append(deepcopy(data))
+    def saving(series, records):
+        write(series, records)
+        saved.append(len(records))
         store.append(snapshot({}, BASE, config, "°C"))
 
-    with patch.object(store.backend, "async_save", saving):
+    with patch.object(store.segments, "append", saving):
         await store.save()
-    assert unpack_history(saved[0])["observations"] == []
-    assert len(store.observations) == 1
+    assert set(saved) == {1} and store.status == "ready"
+    assert len(store.observations) == 2 and store.pending[store._series("obs")]
     await store.save()
     restored = HistoryStore(hass, "test")
     await restored.load(source_signature(config, "°C"))
@@ -204,10 +217,8 @@ async def test_enabled_analytics_report_journal_coverage_and_unload(hass, config
     history = entry.runtime_data.analytics
     await history.task
     assert history.backfill_status == "recorder_unavailable"
-    assert (
-        hass.states.get(entity_id(hass, entry, "room:study:analytics_within_band")).state
-        == "unknown"
-    )
+    assert history.data["analysis"]["zone_stats"]["study"]["coverage"] < 80
+    assert history.report()["analysis"]["zone_stats"]["study"]["within_band"] is None
     await hass.services.async_call(
         DOMAIN,
         "record_adjustment",
@@ -235,6 +246,47 @@ async def test_enabled_analytics_report_journal_coverage_and_unload(hass, config
         await hass.services.async_call(
             DOMAIN, "get_report", {}, blocking=True, return_response=True
         )
+
+
+async def test_capture_reads_the_goal_from_the_deficit_sensor_without_a_new_era(
+    hass, config, sources
+):
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    history = entry.runtime_data.analytics
+    await history.task
+    deficit = entity_id(hass, entry, "room:study:deficit")
+    assert deficit in history.sources
+    goal = {"air_goal": 20.4, "schedule_setpoint": 20.0, "preheating": False}
+    hass.states.async_set(deficit, 2.4, goal)
+    await hass.async_block_till_done()
+    zone = history.store.observations[-1]["zones"]["study"]
+    assert (zone["goal"], zone["schedule"], zone["preheat"]) == (20.4, 20.0, False)
+    # The era is named by the configuration alone, so taking the goal in did not start one.
+    assert history.store.signature == source_signature(history.config, "°C")
+    assert "air_goal_sensor" not in str(history.store.signature)
+
+
+async def test_the_retired_room_sensors_leave_the_registry_and_nothing_else_does(
+    hass, config, sources
+):
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.home_heating_optimisation.analytics.sensor import RETIRED_ROOM_KEYS
+
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    registry = er.async_get(hass)
+    kept = {e.unique_id for e in er.async_entries_for_config_entry(registry, entry.entry_id)}
+    assert f"{entry.entry_id}:system:analytics_status" in kept
+    assert not any(":analytics_" in u and ":room:" in u for u in kept)
+    for key in (*RETIRED_ROOM_KEYS, "someone_elses"):
+        unique_id = f"{entry.entry_id}:room:study:analytics_{key}"
+        registry.async_get_or_create("sensor", DOMAIN, unique_id, config_entry=entry)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    left = {e.unique_id for e in er.async_entries_for_config_entry(registry, entry.entry_id)}
+    assert left == kept | {f"{entry.entry_id}:room:study:analytics_someone_elses"}
 
 
 async def test_backfill_does_not_block_observer_and_is_cancelled_on_unload(hass, config, sources):
@@ -303,11 +355,13 @@ async def test_corrupt_payload_preserved(hass, config, key, value):
     with (
         patch.object(store.backend, "async_load", AsyncMock(return_value=data)),
         patch.object(store.backend, "async_save", AsyncMock()) as save,
+        patch.object(store.segments, "append") as append,
     ):
         await store.load(source_signature(config, "°C"))
         await store.save()
     assert store.status == "storage_read_only"
     save.assert_not_called()
+    append.assert_not_called()
 
 
 def test_retention_keeps_one_boundary_point_and_reports_count_cap(hass, config):
@@ -353,3 +407,119 @@ async def test_options_enable_history_with_context_and_keep_observation_id(hass,
     stats = report["analysis"]["zone_stats"]["study"]
     assert stats["within_band"] is None
     assert "within_band" in stats["suppressed_metrics"]
+
+
+# -- daily files --------------------------------------------------------------------------
+
+
+def points(config, minutes):
+    return [
+        {**snapshot({}, BASE + timedelta(minutes=m), config, "°C"), "intent": {"boiler": None}}
+        for m in minutes
+    ]
+
+
+def single_file(hass_storage, store, observations, signature, **extra):
+    """The history as 0.40 and before left it."""
+    data = {
+        "schema": 2,
+        "signature": signature,
+        "observations": observations,
+        "decision_context": [],
+        "adjustments": [{"time": 1.0, "note": "Valve checked"}],
+        "previous_era": None,
+        "imported_eras": [],
+        "truncated": False,
+        **extra,
+    }
+    key = store.backend.key
+    hass_storage[key] = {"version": 1, "key": key, "data": pack_history(data)}
+    return deepcopy(hass_storage[key])
+
+
+async def test_the_old_history_is_taken_in_once_and_left_as_it_was(
+    hass, config, hass_storage, monkeypatch
+):
+    signature, other = source_signature(config, "°C"), source_signature(config, "°F")
+    store = HistoryStore(hass, "test")
+    old, _ = split_context(points(config, range(0, 60, 5)))
+    earlier, _ = split_context(points(config, range(-60, 0, 5)))
+    before = single_file(
+        hass_storage,
+        store,
+        old,
+        signature,
+        previous_era={"signature": other, "observations": earlier},
+        imported_eras=[{"signature": {"checksum": "abc"}, "observations": earlier}],
+    )
+    await store.load(signature)
+    assert store.status == "ready" and store.observations == old
+    await store.save()
+    assert hass_storage[store.backend.key] == before
+    again = HistoryStore(hass, "test")
+    with patch.object(again.backend, "async_load") as load:
+        await again.load(signature)
+    load.assert_not_called()  # unchanged since, so not read again
+    assert again.observations == old and again.adjustments == store.adjustments
+    assert again.imported_eras == store.imported_eras and not any(again.pending.values())
+    assert again.segments.read(again._series("obs", other), validate_point) == (earlier, 0)
+    # Back on 0.40 for a while: what it recorded is taken in too.
+    longer, _ = split_context(points(config, range(0, 90, 5)))
+    single_file(hass_storage, store, longer, signature)
+    module = "custom_components.home_heating_optimisation.analytics.store"
+    monkeypatch.setattr(f"{module}.file_stamp", lambda path: [1, 2])
+    back = HistoryStore(hass, "test")
+    await back.load(signature)
+    assert back.observations == longer and back.adjustments == store.adjustments
+    assert len(back.pending[back._series("obs")]) == len(longer) - len(old)
+
+
+async def test_a_save_adds_only_new_observations(hass, config):
+    store = HistoryStore(hass, "test")
+    await store.load(source_signature(config, "°C"))
+    for point in points(config, range(0, 600, 5)):
+        store.append(point)
+    await store.save()
+    file = store.segments.directory / f"{store._series('obs')}-{BASE.date()}.log"
+    size = file.stat().st_size
+    with patch.object(store.index_store, "async_save") as index:
+        store.append(points(config, [601])[0])
+        await store.save()
+    index.assert_not_called()
+    assert 0 < file.stat().st_size - size < 1000
+
+
+async def test_a_damaged_day_costs_only_the_damaged_part(hass, config):
+    signature = source_signature(config, "°C")
+    store = HistoryStore(hass, "test")
+    await store.load(signature)
+    for m in (0, 5, 10):
+        store.append(points(config, [m])[0])
+        await store.save()
+    [file] = store.segments.directory.glob("obs-*")
+    lines = [line for line in file.read_bytes().split(b"\n") if line]
+    file.write_bytes(b"\n".join([lines[0], lines[1][:30], lines[2]]))
+    again = HistoryStore(hass, "test")
+    await again.load(signature)
+    assert again.status == "ready"
+    assert [p["time"] - BASE.timestamp() for p in again.observations] == [0, 600]
+
+
+async def test_days_past_retention_and_older_eras_are_deleted(hass, config):
+    store = HistoryStore(hass, "test")
+    await store.load({"era": 1})
+    for day in (0, 1, 20):
+        store.append(points(config, [day * 1440])[0])
+    store.prune((BASE + timedelta(days=20)).timestamp())
+    await store.save()
+    # The last point before the fifteen days is kept with them, as their starting state.
+    days = sorted(f.stem[-10:] for f in store.segments.directory.glob("obs-*"))
+    assert days == ["2026-09-13", "2026-10-02"]
+    for era in (2, 3):
+        store = HistoryStore(hass, "test")
+        await store.load({"era": era})
+        assert store.observations == []
+        store.append(points(config, [era])[0])
+        await store.save()
+    names = {f.name[: -len("-0000-00-00.log")] for f in store.segments.directory.iterdir()}
+    assert names == {store._series("obs"), store._series("ctx"), store._series("obs", {"era": 2})}
