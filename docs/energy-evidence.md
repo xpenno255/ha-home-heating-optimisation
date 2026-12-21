@@ -31,7 +31,7 @@ Each bucket stores, per meter, the counter delta as kWh and a quality:
 | quality | meaning |
 | --- | --- |
 | `ok` | consecutive readings within the cadence |
-| `gap` | delta kept, but the interval was longer than 7.5 minutes; excluded from coverage |
+| `gap` | delta kept, but the interval was longer than 7.5 minutes; excluded from coverage. Up to an hour it counts in the day's kWh; over a longer one the day is not known, so it does not |
 | `rollover` | the counter wrapped at a decade boundary; the delta is recovered arithmetically |
 | `reset` | the counter went backwards without a plausible wrap; energy lost, none invented |
 | `unit_unknown` | the sensor unit is not understood; no kWh |

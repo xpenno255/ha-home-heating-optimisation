@@ -28,6 +28,9 @@ DEFAULTS = {
 ENTITY_FIELDS = ("water_heater_entity", "demand_entity", "cylinder_temp_entity")
 # Charge completion needs this long of continuous, valid, off demand.
 OFF_DWELL_SECONDS = 600
+# A session opens late (after a restart, a boost or a hold) only with this much of its
+# window left, or half the window when that is shorter.
+MIN_REMAINING = timedelta(minutes=45)
 SOURCE_STALE = timedelta(minutes=30)
 UNAVAILABLE = ("unavailable", "unknown", "none", "")
 TEMPORARY_MODES = ("temporary_override", "countdown_override")
@@ -188,12 +191,25 @@ def window(day: date, cfg, zone):
     return start, end
 
 
+def schedule_key(cfg):
+    """Identifies when the schedule was set up: a new key arms it afresh."""
+    return "|".join(
+        (cfg["revision"] or "", ",".join(cfg["weekdays"]), cfg["window_start"], cfg["window_end"])
+    )
+
+
+def latest_opening(start, end):
+    """The last moment a session may still open."""
+    return end - min(MIN_REMAINING, (end - start) / 2)
+
+
 def session_due(now, cfg, zone, armed_since, consumed):
     """The window to open now, if any.
 
-    A window only opens when its start is observed after arming, so a start or
-    enable mid-window skips that session. ``consumed`` is a high-watermark of
-    local dates: clock or DST repeats never open a date twice.
+    ``armed_since`` is when this schedule was enabled or last changed, kept over restarts:
+    enabling it mid-window never raises at once, while a start missed by a restart still
+    opens late. ``consumed`` is a high-watermark of local dates: clock or DST repeats never
+    open a date twice.
     """
     day = now.astimezone(zone).date()
     if WEEKDAYS[day.weekday()] not in cfg["weekdays"]:
@@ -201,9 +217,27 @@ def session_due(now, cfg, zone, armed_since, consumed):
     if consumed is not None and day.isoformat() <= consumed:
         return None
     start, end = window(day, cfg, zone)
-    if armed_since is None or not armed_since <= start <= now < end:
+    if armed_since is None or not armed_since <= start <= now <= latest_opening(start, end):
         return None
     return day, start, end
+
+
+def session_missed(now, cfg, zone, armed_since, consumed):
+    """The date of the latest scheduled session that can no longer open and never did."""
+    if armed_since is None or not cfg["weekdays"]:
+        return None
+    today = now.astimezone(zone).date()
+    for offset in range(8):
+        day = today - timedelta(days=offset)
+        if WEEKDAYS[day.weekday()] not in cfg["weekdays"]:
+            continue
+        start, end = window(day, cfg, zone)
+        if now <= latest_opening(start, end):
+            continue
+        if start < armed_since or (consumed is not None and day.isoformat() <= consumed):
+            return None
+        return day
+    return None
 
 
 def next_window(now, cfg, zone):
@@ -239,21 +273,17 @@ class Evidence:
             self.off_since = mono
         if self.charged and temperature is not None and temperature >= high:
             self.reached = True
-        # A running charge shows the controller allows DHW, so an inactive mode read
-        # alongside it is stale (live 10 Oct: RAMSES kept the previous day's mode).
-        if self.charged and allowed is False and demand is not True:
-            self.schedule_off = True
+        # An inactive mode can be the previous day's (live 10 Oct), so it counts only once
+        # demand has stayed off for the whole dwell: see ``result``.
+        self.schedule_off = allowed is False
 
     def result(self, mono):
         """An early end established by evidence, or None to keep waiting."""
-        if self.reached and (
-            self.schedule_off
-            or (self.off_since is not None and mono - self.off_since >= OFF_DWELL_SECONDS)
-        ):
+        if self.off_since is None or mono - self.off_since < OFF_DWELL_SECONDS:
+            return None
+        if self.reached:
             return "complete"
-        if self.schedule_off:
-            return "incomplete"
-        return None
+        return "incomplete" if self.schedule_off else None
 
     def deadline_outcome(self):
         if not self.charged:

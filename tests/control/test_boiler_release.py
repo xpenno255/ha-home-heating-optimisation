@@ -64,8 +64,6 @@ async def test_dhw_cycles_cannot_create_unapplied_interventions_or_hold(hass):
         c._hub.record_ignition(dt_util.utcnow())
         await c.async_refresh()
     assert calls[-1]["value"] == 70
-    assert c._hub.dhw_cycling.attempts == 0
-    assert not c._hub.dhw_cycling.holding
     assert c.data.cycling_status == "frequent_starts_diagnostic_only"
 
 

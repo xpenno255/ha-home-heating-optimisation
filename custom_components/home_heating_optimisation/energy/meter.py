@@ -95,7 +95,8 @@ def meter_delta(previous, current, spec, bucket_seconds=BUCKET_SECONDS):
     between the last reading and the reset moment, so it yields no kWh. A decade
     rollover is arithmetically recoverable. A source or unit change is a reset
     flagged as source_changed. A gap longer than the cadence keeps the metered
-    kWh but is excluded from coverage because its time allocation is unknown.
+    kWh (and its length) but is excluded from coverage because its time allocation is
+    unknown; daily totals count the shorter ones.
     """
     result = {"kwh": None, "quality": "missing", "source_changed": False}
     if current is None or not finite(current.get("value")):
@@ -129,7 +130,9 @@ def meter_delta(previous, current, spec, bucket_seconds=BUCKET_SECONDS):
         return result
     result["kwh"] = to_kwh(delta, unit, **convert)
     elapsed = current["time"] - previous["time"]
-    result["quality"] = "gap" if elapsed > bucket_seconds * GAP_FACTOR else "ok"
+    result["quality"] = "ok"
+    if elapsed > bucket_seconds * GAP_FACTOR:
+        result.update(quality="gap", gap_seconds=round(elapsed))
     return result
 
 

@@ -925,7 +925,9 @@ async def test_lower_limits_and_dhw_transition(hass, controlled, sources):
     hass.states.async_set("number.limit", "unavailable")
     calls.clear()
     await c.boiler.async_refresh()
-    assert calls == []
+    # The last known limit stands: stopping would let the boiler run at its dial.
+    assert calls[-1][1]["value"] == 60
+    assert c.boiler.data.max_flow_source == "held"
 
 
 async def test_failed_write_does_not_advance_memory(hass, controlled, sources):

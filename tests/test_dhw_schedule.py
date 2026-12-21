@@ -10,6 +10,7 @@ import pytest
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 
 from custom_components.home_heating_optimisation.const import DOMAIN, effective_config
 from custom_components.home_heating_optimisation.control.migration import handover
@@ -164,7 +165,7 @@ async def test_deadline_distinguishes_target_not_reached(hass, controlled, sourc
     assert schedule.store.data["last"]["outcome"] == "target_not_reached"
 
 
-async def test_schedule_off_after_charging_ends_early_as_incomplete(
+async def test_schedule_off_after_charging_ends_as_incomplete_once_settled(
     hass,
     controlled,  # noqa: F811
     sources,
@@ -177,6 +178,8 @@ async def test_schedule_off_after_charging_ends_early_as_incomplete(
     hass.states.async_set("sensor.hw", 0)
     heater(hass, 60.0, active=False)
     await at(hass, freezer, schedule, minutes=1)
+    assert len(writes) == 1
+    await at(hass, freezer, schedule, minutes=10)
     assert writes[-1]["setpoint"] == 50.0
     await at(hass, freezer, schedule, minutes=2)
     assert schedule.store.data["last"]["outcome"] == "incomplete"
@@ -199,7 +202,7 @@ async def test_charge_while_mode_reads_inactive_keeps_the_higher_target(
     assert len(writes) == 1 and schedule.status == "elevated"
     hass.states.async_set("sensor.cylinder", 60.5, {"unit_of_measurement": "°C"})
     hass.states.async_set("sensor.hw", 0)
-    await at(hass, freezer, schedule, minutes=1)
+    await at(hass, freezer, schedule, minutes=11)
     assert writes[-1]["setpoint"] == 50.0
     await at(hass, freezer, schedule, minutes=2)
     assert schedule.store.data["last"]["outcome"] == "complete"
@@ -494,9 +497,14 @@ def test_evidence_needs_charge_target_and_continuous_off():
 def test_evidence_ignores_inactive_mode_during_a_charge():
     ev = Evidence()
     ev.observe(0, True, None, False, 60)
-    assert ev.charged and not ev.schedule_off and ev.result(10) is None
-    ev.observe(20, False, None, False, 60)
-    assert ev.result(30) == "incomplete"
+    assert ev.charged and ev.result(10) is None
+    # Neither a stale nor a briefly off demand makes that mode believable ...
+    ev.observe(20, None, None, False, 60)
+    assert ev.result(700) is None
+    ev.observe(720, False, None, False, 60)
+    assert ev.result(730) is None
+    # ... only demand that stays off does.
+    assert ev.result(1320) == "incomplete"
 
 
 def test_rename_updates_dhw_section():
@@ -677,3 +685,260 @@ async def test_store_without_visitor_key_loads(hass, controlled, sources, freeze
         store.backend.async_load = load
         await store.load()
         assert store.ready and store.data["visitor"] == {"on": False, "until": None}
+
+
+# -- the weekly session never fails unnoticed ---------------------------------------
+
+WEEKLY = "dhw_weekly_incomplete"
+
+
+def weekly_issue(hass):
+    return ir.async_get(hass).async_get_issue(DOMAIN, WEEKLY)
+
+
+async def restart(hass, entry, freezer, down_until):
+    """HA stops without unloading (as at a crash or shutdown) and starts again later."""
+    entry.runtime_data.dhw.stop = lambda: _noop()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    freezer.move_to(down_until)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    schedule = entry.runtime_data.dhw
+    schedule._mono = lambda: dt_util.utcnow().timestamp()
+    return schedule
+
+
+async def complete(hass, freezer, schedule):
+    """Charge to the higher target, settle and restore."""
+    await at(hass, freezer, schedule, minutes=2)
+    hass.states.async_set("sensor.hw", 100)
+    await at(hass, freezer, schedule, minutes=20)
+    hass.states.async_set("sensor.cylinder", 60.5, {"unit_of_measurement": "°C"})
+    hass.states.async_set("sensor.hw", 0)
+    await at(hass, freezer, schedule, seconds=1)
+    await at(hass, freezer, schedule, minutes=10)
+    await at(hass, freezer, schedule, minutes=2)
+
+
+async def test_a_start_missed_by_a_restart_opens_late_once(hass, controlled, sources, freezer):  # noqa: F811
+    entry, schedule, writes = await begin(hass, controlled, freezer)
+    await at(hass, freezer, schedule, monday(3, 59))
+    schedule = await restart(hass, entry, freezer, monday(4, 20))
+    await at(hass, freezer, schedule, seconds=30)
+    assert writes == [RAISED] and schedule.status == "elevated"
+    await complete(hass, freezer, schedule)
+    assert schedule.store.data["weekly"] == {
+        "day": "2026-09-28",
+        "outcome": "complete",
+        "skipped": None,
+    }
+    await at(hass, freezer, schedule, monday(5, 10))
+    assert writes == [RAISED, NORMAL] and weekly_issue(hass) is None
+
+
+async def test_too_little_window_left_is_missed_with_a_repair_until_the_next_complete_one(
+    hass, controlled, sources, freezer
+):  # noqa: F811
+    entry, schedule, writes = await begin(hass, controlled, freezer)
+    await at(hass, freezer, schedule, monday(3, 59))
+    schedule = await restart(hass, entry, freezer, monday(5, 30))
+    await at(hass, freezer, schedule, seconds=30)
+    assert writes == [] and schedule.status == "armed"
+    assert schedule.report()["weekly"]["outcome"] == "missed"
+    assert weekly_issue(hass) is not None
+    # Still there after a restart; gone with the next complete session.
+    schedule = await restart(hass, entry, freezer, monday(12))
+    await at(hass, freezer, schedule, seconds=30)
+    assert weekly_issue(hass) is not None
+    await at(hass, freezer, schedule, monday(4) + timedelta(days=7))
+    assert writes == [RAISED] and weekly_issue(hass) is not None
+    await complete(hass, freezer, schedule)
+    assert weekly_issue(hass) is None and schedule.report()["weekly_problem"] is None
+
+
+async def test_changing_the_window_midway_does_not_raise_at_once(
+    hass, controlled, sources, freezer
+):  # noqa: F811
+    entry, schedule, writes = await begin(
+        hass, controlled, freezer, window_start="01:00:00", window_end="02:00:00"
+    )
+    await at(hass, freezer, schedule, monday(4, 30))
+    config = deepcopy(effective_config(entry))
+    config["dhw_schedule"].update(window_start="04:00:00", window_end="06:00:00")
+    hass.config_entries.async_update_entry(entry, data=config)
+    await hass.async_block_till_done()
+    schedule = entry.runtime_data.dhw
+    await at(hass, freezer, schedule, minutes=1)
+    await at(hass, freezer, schedule, monday(6, 30))
+    assert writes == [] and weekly_issue(hass) is None
+
+
+async def test_a_raise_never_seen_is_sent_again_a_few_times(hass, controlled, sources, freezer):  # noqa: F811
+    _, schedule, writes = await begin(hass, controlled, freezer, reply=False)
+    for minute in range(0, 119, 2):
+        await at(hass, freezer, schedule, monday(4) + timedelta(minutes=minute))
+    assert writes == [RAISED] * 3
+    # HA never saw the raise, but the controller may have taken it: restored all the same.
+    await at(hass, freezer, schedule, monday(6))
+    assert writes == [RAISED] * 3 + [NORMAL]
+    await at(hass, freezer, schedule, minutes=2)
+    assert schedule.store.data["transaction"] is None
+    assert schedule.store.data["last"]["outcome"] == "no_charge"
+    assert weekly_issue(hass) is not None
+
+
+async def test_a_resent_raise_that_arrives_carries_on(hass, controlled, sources, freezer):  # noqa: F811
+    _, schedule, writes = await begin(hass, controlled, freezer, reply=False)
+    await at(hass, freezer, schedule, monday(4))
+    await at(hass, freezer, schedule, minutes=6)
+    assert writes == [RAISED] * 2
+    heater(hass, 60.0)
+    for _ in range(5):
+        await at(hass, freezer, schedule, minutes=6)
+    # Seen once: a later return to the old value is someone else's doing, never overridden.
+    heater(hass, 50.0)
+    for _ in range(3):
+        await at(hass, freezer, schedule, minutes=6)
+    assert writes == [RAISED] * 2
+    await at(hass, freezer, schedule, monday(6))
+    await at(hass, freezer, schedule, minutes=2)
+    assert writes == [RAISED] * 2
+    assert schedule.report()["weekly"]["skipped"] == "target changed by someone else"
+    assert weekly_issue(hass) is None
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [
+        ("away", "away"),
+        ("boost", "hot water override"),
+        ("target", "target changed by someone else"),
+        ("visitor", "visitor mode"),
+    ],
+)
+async def test_a_deliberate_skip_is_only_noted(hass, controlled, sources, freezer, cause, reason):  # noqa: F811
+    _, schedule, writes = await begin(hass, controlled, freezer)
+    await at(hass, freezer, schedule, monday(3, 50))
+    if cause == "away":
+        hass.states.async_set("climate.controller", "heat", {"system_mode": "away"})
+    elif cause == "boost":
+        heater(hass, mode="temporary_override")
+    elif cause == "target":
+        heater(hass, 55.0)
+    else:
+        await visitor(hass, schedule)
+    await at(hass, freezer, schedule, monday(4))
+    await at(hass, freezer, schedule, monday(5, 10))
+    await at(hass, freezer, schedule, monday(6, 10))
+    assert writes == ([RAISED] if cause == "visitor" else [])
+    assert reason in schedule.report()["weekly"]["skipped"]
+    assert weekly_issue(hass) is None
+
+
+async def test_a_blocked_session_is_a_fault(hass, controlled, sources, freezer):  # noqa: F811
+    _, schedule, writes = await begin(hass, controlled, freezer)
+    await at(hass, freezer, schedule, monday(3, 59))
+    hass.states.async_set(WH, "unavailable")
+    await at(hass, freezer, schedule, monday(4))
+    await at(hass, freezer, schedule, monday(5, 30))
+    assert writes == [] and schedule.report()["weekly"]["skipped"] is None
+    assert weekly_issue(hass) is not None
+
+
+async def test_restoring_never_gives_up_nor_overwrites_another_value(
+    hass, controlled, sources, freezer
+):  # noqa: F811
+    entry, schedule, writes = await begin(hass, controlled, freezer, reply=False)
+    await at(hass, freezer, schedule, monday(4))
+    heater(hass, 60.0)
+    await at(hass, freezer, schedule, monday(4, 5))
+    await at(hass, freezer, schedule, monday(6))
+    for _ in range(30):
+        await at(hass, freezer, schedule, minutes=10)
+    sent = writes.count(NORMAL)
+    assert 9 <= sent <= 14  # three quick ones, then every half hour
+    schedule = await restart(hass, entry, freezer, dt_util.utcnow() + timedelta(minutes=5))
+    for _ in range(12):
+        await at(hass, freezer, schedule, minutes=10)
+    assert writes.count(NORMAL) >= sent + 3
+    heater(hass, 55.0)
+    sent = len(writes)
+    for _ in range(6):
+        await at(hass, freezer, schedule, minutes=10)
+    assert len(writes) == sent and schedule.store.data["transaction"] is None
+
+
+async def test_a_disk_error_home_assistant_only_logs_stops_the_raise(
+    hass, controlled, sources, freezer
+):  # noqa: F811
+    _, schedule, writes = await begin(hass, controlled, freezer)
+
+    async def full(self, data):
+        raise WriteError("disk full")
+
+    with patch("homeassistant.helpers.storage.Store._async_write_data", full):
+        await at(hass, freezer, schedule, monday(4))
+        assert writes == [] and schedule.store.status == "save_failed"
+    assert weekly_issue(hass) is not None
+
+
+async def test_our_own_cutoff_hold_makes_way_for_the_session(hass, controlled, sources, freezer):  # noqa: F811
+    config = {
+        **controlled,
+        "dhw_cutoff": {
+            "enabled": True,
+            "water_heater_entity": WH,
+            "demand_entity": "sensor.hw",
+            "cylinder_temp_entity": "sensor.cylinder",
+        },
+    }
+    entry, schedule, writes = await begin(hass, config, freezer)
+    modes = []
+
+    async def set_mode(call):
+        modes.append(call.data["mode"])
+        heater(hass, mode=call.data["mode"], active=call.data.get("active", True))
+
+    hass.services.async_register("ramses_cc", "set_dhw_mode", set_mode)
+    cutoff = entry.runtime_data.dhw_cutoff
+
+    async def both(when):
+        freezer.move_to(when)
+        hass.states.async_set(
+            "sensor.cylinder", 51.5, {"unit_of_measurement": "°C"}, force_update=True
+        )
+        hass.states.async_set(
+            "sensor.hw", hass.states.get("sensor.hw").state, {}, force_update=True
+        )
+        await hass.async_block_till_done()
+        await cutoff.step()
+        await schedule.step()
+        await hass.async_block_till_done()
+
+    hass.states.async_set("sensor.hw", 100)
+    await both(monday(3, 45))
+    hass.states.async_set("sensor.hw", 0)
+    await both(monday(3, 46))
+    assert modes == ["temporary_override"] and cutoff.status == "holding"
+    await both(monday(4))
+    await both(monday(4, 1))
+    assert modes == ["temporary_override", "follow_schedule"] and writes == [RAISED]
+    # The charge starts before HA shows the raised target: it is not stopped at the old one.
+    heater(hass)
+    hass.states.async_set("sensor.hw", 100)
+    await both(monday(4, 2))
+    assert modes == ["temporary_override", "follow_schedule"]
+
+
+async def test_store_from_this_version_loads_the_old_way(hass, controlled, sources, freezer):  # noqa: F811
+    """v0.40.1 reads the keys it knows and ignores the rest: they must stay valid."""
+    from custom_components.home_heating_optimisation.dhw.store import valid_transaction
+
+    _, schedule, _ = await begin(hass, controlled, freezer)
+    await at(hass, freezer, schedule, monday(4))
+    data = await schedule.store.backend.async_load()
+    assert data["schema"] == 1 and valid_transaction(data["state"]["transaction"])
+    assert {"consumed", "applied_revision", "paused", "paused_day", "last", "visitor"} <= set(
+        data["state"]
+    )

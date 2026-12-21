@@ -1,9 +1,8 @@
 """Pure flow-temperature functions (spec v0.1 §3.2, §3.3).
 
-Heating curve, demand correction, return ceiling, cycling guard, DHW target and
-hysteresis/min-hold. Nothing here knows about entities or Home Assistant; the
-hub supplies filtered demand, toggle counts and sensor freshness, and the
-coordinator calls these functions once per cycle.
+Heating curve, demand correction, return ceiling, DHW target and hysteresis/min-hold.
+Nothing here knows about entities or Home Assistant; the hub supplies filtered demand
+and sensor freshness, and the coordinator calls these functions once per cycle.
 """
 
 from __future__ import annotations
@@ -13,10 +12,8 @@ from datetime import datetime, timedelta
 
 from .model import (
     CurveParams,
-    CyclingGuardParams,
     DemandCorrectionParams,
     DemandCorrectionState,
-    DhwCyclingState,
     DhwParams,
     HysteresisParams,
     ReturnCeilingParams,
@@ -175,73 +172,18 @@ def return_ceiling_step(
 
 
 # ---------------------------------------------------------------------------
-# 4. Cycling guard — heating (§3.2.4). Flat penalty while the condition holds.
+# 4. DHW target (§3.3)
 # ---------------------------------------------------------------------------
-
-
-def cycling_guard_correction(
-    toggle_count: int,
-    demand_filtered: float | None,
-    params: CyclingGuardParams = CyclingGuardParams(),
-) -> float:
-    # A start count does not establish the cause or the correct direction.
-    # Keep this pure API for callers, but all cycling control is diagnostic.
-    return 0.0
-
-
-# ---------------------------------------------------------------------------
-# 5. Floor (§3.2.5) — phase 1 uses flow_min only
-# ---------------------------------------------------------------------------
-
-
-def heating_target(
-    t_out: float,
-    demand_state: DemandCorrectionState,
-    return_state: ReturnCorrectionState,
-    cycling_correction: float,
-    params: CurveParams = CurveParams(),
-) -> float:
-    """Combine curve + corrections, clamped to [flow_min, flow_max] (floor = flow_min)."""
-    curve = heating_curve(t_out, params)
-    total = curve + demand_state.correction + return_state.correction + cycling_correction
-    return clamp(total, params.flow_min, params.flow_max)
-
-
-# ---------------------------------------------------------------------------
-# 6. DHW target (§3.3)
-# ---------------------------------------------------------------------------
-
-
-def dhw_return_correction(
-    return_temp: float | None, fresh: bool, params: DhwParams = DhwParams()
-) -> float:
-    """DHW completion takes priority; high return alone is not a coil fault."""
-    return 0.0
-
-
-def dhw_cycling_correction(
-    state: DhwCyclingState,
-    toggle_count: int,
-    now: datetime,
-    params: DhwParams = DhwParams(),
-) -> tuple[float, DhwCyclingState, bool]:
-    """Retired interventions: clear legacy holds without creating new ones."""
-    return 0.0, DhwCyclingState(), False
 
 
 def dhw_target(
     cylinder_temp: float | None,
-    return_temp: float | None,
-    return_fresh: bool,
-    toggle_count: int,
-    cycling_state: DhwCyclingState,
-    now: datetime,
     params: DhwParams = DhwParams(),
     *,
     cylinder_target: float | None = None,
     fallback: float | None = None,
     completion_margin: float = 5.0,
-) -> tuple[float, DhwCyclingState, bool]:
+) -> float:
     """Follow cylinder temperature while preserving configured completion headroom.
 
     Missing cylinder data uses the commissioned fallback (by default the
@@ -256,7 +198,7 @@ def dhw_target(
     )
     if cylinder_target is not None:
         base = max(base, cylinder_target + completion_margin)
-    return clamp(base, params.dhw_flow_min, params.dhw_flow_max), DhwCyclingState(), False
+    return clamp(base, params.dhw_flow_min, params.dhw_flow_max)
 
 
 # ---------------------------------------------------------------------------

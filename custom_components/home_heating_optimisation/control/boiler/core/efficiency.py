@@ -36,6 +36,10 @@ REFERENCE_OUTPUT_80_60_KW = 30.0
 
 RETURN_MIN_C = 30.0
 RETURN_MAX_C = 60.0
+# Outside that range no running figure is shown, but the averages count the burn at the
+# nearest end of it: leaving hot returns out made hot water look better than it was, and
+# leaving cool ones out made heating look worse.
+PLAUSIBLE_RETURN_C = (5.0, 95.0)
 
 PROFILE_DISABLED = "disabled"
 PROFILE_BG430I_NATURAL_GAS = "bg430i_natural_gas"
@@ -62,7 +66,7 @@ STATUS_OK = "ok"
 class EfficiencyEstimate:
     percent: int | None
     status: str
-    # Unrounded value, for weighting; not part of equality.
+    # Unrounded value for the averages, also outside the range; not part of equality.
     exact: float | None = field(default=None, compare=False)
 
 
@@ -120,7 +124,10 @@ def estimate(
         return EfficiencyEstimate(None, STATUS_RETURN_UNAVAILABLE)
     percent = _bg430i_reference_percent(return_c)
     if percent is None:
-        return EfficiencyEstimate(None, STATUS_RETURN_OUT_OF_RANGE)
+        low, high = PLAUSIBLE_RETURN_C
+        nearest = min(RETURN_MAX_C, max(RETURN_MIN_C, return_c))
+        exact = _bg430i_reference_percent(nearest) if low <= return_c <= high else None
+        return EfficiencyEstimate(None, STATUS_RETURN_OUT_OF_RANGE, exact)
     return EfficiencyEstimate(round(percent), STATUS_OK, percent)
 
 

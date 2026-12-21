@@ -42,6 +42,8 @@ READING_MAX_AGE = timedelta(minutes=10)
 # Time for the controller to echo the override before it is sent once more.
 CONFIRM = timedelta(minutes=3)
 MAX_ATTEMPTS = 2
+# Wait after a command that failed, doubling from the first to the second value.
+BACKOFF_MIN, BACKOFF_MAX = timedelta(minutes=1), timedelta(minutes=15)
 
 
 def cutoff_config(config):
@@ -107,6 +109,11 @@ def _reading(state, earliest, now):
     if state.attributes.get("unit_of_measurement") == "°F":
         value = (value - 32) * 5 / 9
     return value if math.isfinite(value) and -20 <= value <= 110 else None
+
+
+def backoff(failures):
+    """How long to wait before the next command after this many failures in a row."""
+    return min(BACKOFF_MAX, BACKOFF_MIN * 2 ** min(failures - 1, 10))
 
 
 def cutoff_temperature(params, margin):

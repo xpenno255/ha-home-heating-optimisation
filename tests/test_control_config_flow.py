@@ -89,7 +89,6 @@ async def test_standalone_setup_builds_runtime_schema_in_shadow(
             "flow_max": 58,
             "dhw_flow_min": 52,
             "dhw_flow_max": 68,
-            "dhw_return_ceiling": 57,
             "manual_hold_minutes": 45,
             **({"efficiency_profile": efficiency_profile} if efficiency_profile else {}),
         },
@@ -275,6 +274,8 @@ async def test_loaded_shadow_boiler_edit_reaches_runtime_without_writes(
     controlled = deepcopy(controlled)
     controlled["control"]["hub"]["house_dir"] = "house"
     controlled["control"]["rooms"]["study"]["config"]["room_id"] = "study"
+    # An option no longer offered: an earlier version, if reinstalled, still finds its value.
+    controlled["control"]["boiler"]["config"]["dhw_return_ceiling"] = 57
     item, controls, calls = await start(hass, controlled)
     await handover(controls)
     assert controls.settings.get("ownership") == "ready"
@@ -304,6 +305,7 @@ async def test_loaded_shadow_boiler_edit_reaches_runtime_without_writes(
     assert restored.boiler._config["flow_min"] == 41
     assert restored.boiler._config["flow_max"] == 59
     assert restored.boiler._config["manual_hold_minutes"] == 75
+    assert restored.boiler._config["dhw_return_ceiling"] == 57
     assert not restored.boiler.enabled
     assert not restored.rooms["study"].enabled
     assert not restored.rooms["study"].occupancy_enabled

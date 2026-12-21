@@ -33,6 +33,14 @@ Leave every controller in shadow for comparison. Then run `home_heating_optimisa
 
 Each room has a shadow/active select. The boiler has shadow/auto/hold. Active selections are refused until ownership is complete; every actuator call checks ownership again. Enabled legacy entries block writes even when those entries report shadow. Relevant enabled automation writers and currently running writer scripts also block activation where their loaded action configuration can be identified. Idle manual scripts (including Heating Extra Boost) remain usable; externally scheduled clients and dynamically generated calls still require a commissioning inventory.
 
+The boiler returns to its own dial about two minutes after the last flow command, so HHO keeps sending one:
+
+- **Flow set by hand.** HHO keeps sending that value for the manual-change hold (default 30 minutes), within the configured and boiler limits. A hot water charge still gets enough flow to finish. A change of boiler mode, an Evohome stand-down or a restart ends the hold.
+- **Turned off by hand.** A setpoint or maximum flow below the minimum heating flow (the front dial at 0) means "off". Nothing is sent, in `auto` or `hold`, until the dial is turned back up; a setpoint that low while the maximum still reads normal is left alone for at most the manual-change hold.
+- **`hold`.** Keeps sending the flow the boiler had when `hold` was chosen, or one set by hand since. It survives a restart.
+- **Outdoor temperature missing.** The last reading is used for as long as a silent sensor's would be (2 hours), then 0 °C is assumed. `outdoor_source` shows `live`, `held` or `fallback`; a repair follows after an hour.
+- **Maximum flow entity missing.** The last known limit applies, with a repair after an hour. If none was ever known, nothing is sent and the write status is `suspended`.
+
 There are independent room/boiler enable switches, occupancy switches, a global comfort switch, comfort trust/cap numbers, boiler design/return/DHW tuning numbers and a DHW diagnostic reset button. Mode and enable settings are saved before taking effect. A restart restores active selections only after completed ownership and initialization; interrupted handovers and corrupt/unwritable controller storage cannot grant permission to write.
 
 Run `home_heating_optimisation.rollback_controls` with `confirm: true` to stop new writes and restore the legacy entries disabled by handover. Legacy settings remain as they were; if they were in shadow, rollback restores shadow. An in-flight actuator call is allowed to settle before the old owner can be restored. A legacy entry that has since been deleted counts as retired: it does not block handover, and rollback restores the ones that are left and lists the missing ones as `removed_entries`. One that still exists and is enabled always blocks.
