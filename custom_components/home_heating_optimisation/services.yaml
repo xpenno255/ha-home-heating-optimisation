@@ -236,9 +236,27 @@ get_recommendations:
 
 preview_control_import:
 import_controls:
+  fields:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
 get_control_report:
 handover_controls:
+  fields:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
 rollback_controls:
+  fields:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
 
 preview_history_import:
   fields:
@@ -402,3 +420,9 @@ migrate_identities:
       selector:
         boolean:
 rollback_identity_migration:
+  fields:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:

@@ -740,7 +740,7 @@
     },
     "reload_house_model": {
       "name": "Reload house model",
-      "description": "Read the configured survey files again. Invalid files make the model unavailable; measurements and existing controls continue."
+      "description": "Read the configured survey files again. Invalid files make the model unavailable; measurements and existing controls continue. Administrators only."
     },
     "run_review": {
       "name": "Run heating review",
@@ -800,7 +800,13 @@
     },
     "import_controls": {
       "name": "Import controllers",
-      "description": "Copy existing controllers and survey into consolidated shadow control."
+      "description": "Copy existing controllers and survey into consolidated shadow control. Administrators only.",
+      "fields": {
+        "confirm": {
+          "name": "Confirm",
+          "description": "Must be true. Read preview_control_import first."
+        }
+      }
     },
     "get_control_report": {
       "name": "Get control report",
@@ -808,11 +814,23 @@
     },
     "handover_controls": {
       "name": "Hand over / claim control ownership",
-      "description": "For imports, disable retained legacy controllers; for standalone setup, verify no legacy conflict. Then journal consolidated ownership while remaining in shadow."
+      "description": "For imports, disable retained legacy controllers; for standalone setup, verify no legacy conflict. Then journal consolidated ownership while remaining in shadow. Administrators only.",
+      "fields": {
+        "confirm": {
+          "name": "Confirm",
+          "description": "Must be true. The legacy controllers are switched off."
+        }
+      }
     },
     "rollback_controls": {
       "name": "Restore legacy controllers",
-      "description": "Stop consolidated writes and re-enable the retained legacy controllers."
+      "description": "Stop consolidated writes and re-enable the retained legacy controllers. Administrators only.",
+      "fields": {
+        "confirm": {
+          "name": "Confirm",
+          "description": "Must be true. This integration stops controlling the heating."
+        }
+      }
     },
     "get_journal": {
       "name": "Get intervention journal",
@@ -832,7 +850,7 @@
         },
         "include_private": {
           "name": "Include private notes",
-          "description": "Include household note text. Off by default."
+          "description": "Include household note text. Off by default. Administrators only."
         }
       }
     },
@@ -848,7 +866,7 @@
     },
     "import_history": {
       "name": "Import history",
-      "description": "Copy compatible Radiator Analytics observations and adjustment notes into private storage as a separate imported era. Current analysis is unchanged and the legacy file is never modified.",
+      "description": "Copy compatible Radiator Analytics observations and adjustment notes into private storage as a separate imported era. Current analysis is unchanged and the legacy file is never modified. Administrators only.",
       "fields": {
         "mapping": {
           "name": "Mapping",
@@ -862,7 +880,7 @@
     },
     "retire_legacy_store": {
       "name": "Retire legacy history store",
-      "description": "Rename the Radiator Analytics store file after its content has been imported. Requires the legacy integration to be removed and an import matching the file checksum.",
+      "description": "Rename the Radiator Analytics store file after its content has been imported. Requires the legacy integration to be removed and an import matching the file checksum. Administrators only.",
       "fields": {
         "confirm": {
           "name": "Confirm",
@@ -872,7 +890,7 @@
     },
     "set_preheat_lead": {
       "name": "Set pre-heat lead",
-      "description": "Set how many minutes earlier (or later, if negative) one room's warm-up starts for the switchpoint at one time of day. This is the same figure the arrival learning adjusts, so the learning carries on from the value set here.",
+      "description": "Set how many minutes earlier (or later, if negative) one room's warm-up starts for the switchpoint at one time of day. This is the same figure the arrival learning adjusts, so the learning carries on from the value set here. Administrators only.",
       "fields": {
         "room_id": {
           "name": "Room ID",
@@ -1002,7 +1020,7 @@
         },
         "include_private": {
           "name": "Include private notes",
-          "description": "Include private decision and intervention notes in the response."
+          "description": "Include private decision and intervention notes in the response. Administrators only."
         }
       }
     },
@@ -1142,7 +1160,7 @@
     },
     "migrate_identities": {
       "name": "Migrate legacy output identities",
-      "description": "After handover, move compatible legacy output entity IDs (with their history and statistics) onto the consolidated entities. Incompatible metrics are archived under their legacy IDs. Requires confirm: true.",
+      "description": "After handover, move compatible legacy output entity IDs (with their history and statistics) onto the consolidated entities. Incompatible metrics are archived under their legacy IDs. Requires confirm: true. Administrators only.",
       "fields": {
         "confirm": {
           "name": "Confirm",
@@ -1152,7 +1170,13 @@
     },
     "rollback_identity_migration": {
       "name": "Roll back identity migration",
-      "description": "Rename consolidated entities back and recreate the journalled legacy registry entries."
+      "description": "Rename consolidated entities back and recreate the journalled legacy registry entries. Administrators only.",
+      "fields": {
+        "confirm": {
+          "name": "Confirm",
+          "description": "Must be true. Entity IDs go back to the legacy integrations."
+        }
+      }
     }
   },
   "issues": {

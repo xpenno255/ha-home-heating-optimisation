@@ -1,9 +1,16 @@
-"""Explicit journal and structured evidence actions; never actuator commands."""
+"""Explicit journal and structured evidence actions; never actuator commands.
+
+Reading stays open to every user. What changes control ownership, stored history or the
+warm-up lead needs an administrator, and what replaces or gives up control also needs
+``confirm: true``. Automations and scripts that run without a user are allowed, as Home
+Assistant does for its own administrator actions.
+"""
 
 import voluptuous as vol
 from homeassistant.core import SupportsResponse, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from .advisor.evidence import MAX_QUESTION_CHARS, TASKS
@@ -32,6 +39,13 @@ def async_register_services(hass):
         if coordinator.analytics is None:
             raise ServiceValidationError("Enable historical analytics first")
         return coordinator.analytics
+
+    async def private_allowed(call):
+        """Household note text is for administrators."""
+        if call.data["include_private"] and call.context.user_id:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if user is None or not user.is_admin:
+                raise Unauthorized(context=call.context)
 
     async def record(call):
         coordinator = analytics()
@@ -77,6 +91,7 @@ def async_register_services(hass):
             raise HomeAssistantError("Adjustment is held in memory but could not be saved")
 
     async def get_journal(call):
+        await private_allowed(call)
         journal = getattr(heating(), "journal", None)
         if journal is None or not journal.enabled:
             return {"events": [], "count": 0, "truncated": False, "status": "disabled"}
@@ -127,7 +142,8 @@ def async_register_services(hass):
             raise ServiceValidationError("The daily scorecard is not running")
         return card.report(call.data["days"])
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "set_preheat_lead",
         set_preheat_lead,
@@ -177,7 +193,9 @@ def async_register_services(hass):
         schema=vol.Schema({}),
         supports_response=SupportsResponse.ONLY,
     )
-    hass.services.async_register(DOMAIN, "reload_house_model", reload_house, schema=vol.Schema({}))
+    async_register_admin_service(
+        hass, DOMAIN, "reload_house_model", reload_house, schema=vol.Schema({})
+    )
     hass.services.async_register(
         DOMAIN,
         "record_adjustment",
@@ -307,6 +325,7 @@ def async_register_services(hass):
         )
 
     async def list_recommendations(call):
+        await private_allowed(call)
         return recommendations().report_list(
             state=call.data.get("state"),
             report_id=call.data.get("report_id"),
@@ -546,7 +565,8 @@ def async_register_services(hass):
         schema=vol.Schema({vol.Optional("mapping"): MAPPING}),
         supports_response=SupportsResponse.ONLY,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "import_history",
         history_import,
@@ -555,7 +575,8 @@ def async_register_services(hass):
         ),
         supports_response=SupportsResponse.ONLY,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "retire_legacy_store",
         history_retire,
@@ -577,21 +598,25 @@ def async_register_services(hass):
         heating_ = heating()
         return await identity_migration.rollback(hass, heating_.config_entry)
 
-    hass.services.async_register(
-        DOMAIN,
-        "migrate_identities",
-        identity_migrate,
-        schema=vol.Schema({vol.Required("confirm"): True}),
-        supports_response=SupportsResponse.ONLY,
-    )
     for name, handler in (
-        ("preview_identity_migration", identity_preview),
-        ("rollback_identity_migration", identity_rollback),
-        ("preview_control_import", control_preview),
         ("import_controls", control_import),
-        ("get_control_report", control_report),
         ("handover_controls", control_handover),
         ("rollback_controls", control_rollback),
+        ("migrate_identities", identity_migrate),
+        ("rollback_identity_migration", identity_rollback),
+    ):
+        async_register_admin_service(
+            hass,
+            DOMAIN,
+            name,
+            handler,
+            schema=vol.Schema({vol.Required("confirm"): True}),
+            supports_response=SupportsResponse.ONLY,
+        )
+    for name, handler in (
+        ("preview_control_import", control_preview),
+        ("get_control_report", control_report),
+        ("preview_identity_migration", identity_preview),
     ):
         hass.services.async_register(
             DOMAIN, name, handler, schema=vol.Schema({}), supports_response=SupportsResponse.ONLY
