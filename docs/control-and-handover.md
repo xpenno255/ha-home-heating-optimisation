@@ -31,6 +31,7 @@ Each room has a shadow/active select. The boiler has shadow/auto/hold. Active se
 The boiler returns to its own dial about two minutes after the last flow command, so HHO keeps sending one:
 
 - **Flow set by hand.** HHO keeps sending that value for the manual-change hold (default 30 minutes), within the configured and boiler limits. A hot water charge still gets enough flow to finish. A change of boiler mode, an Evohome stand-down or a restart ends the hold.
+- **Turned off by hand.** A setpoint or maximum flow below the minimum heating flow (the front dial at 0) means "off". Nothing is sent, in `auto` or `hold`, until the dial is turned back up; a setpoint that low while the maximum still reads normal is left alone for at most the manual-change hold.
 - **`hold`.** Keeps sending the flow the boiler had when `hold` was chosen, or one set by hand since. It survives a restart.
 - **Outdoor temperature missing.** The last reading is used for as long as a silent sensor's would be (2 hours), then 0 °C is assumed. `outdoor_source` shows `live`, `held` or `fallback`; a repair follows after an hour.
 - **Maximum flow entity missing.** The last known limit applies, with a repair after an hour. If none was ever known, nothing is sent and the write status is `suspended`.

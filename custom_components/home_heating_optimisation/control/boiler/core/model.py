@@ -127,6 +127,8 @@ class WriteMemory:
 class ManualHoldParams:
     hold_minutes: float = 30.0
     tolerance: float = 0.5
+    # A hand-set value below this is "off", not a flow temperature.
+    off_below: float = 0.0
 
 
 @dataclass(frozen=True)

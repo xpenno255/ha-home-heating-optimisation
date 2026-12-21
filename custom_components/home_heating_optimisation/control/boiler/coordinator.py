@@ -138,6 +138,7 @@ from .core.policy import (
     decide_write,
     detect_manual_hold,
     infer_dhw_demand,
+    is_off,
     zone_max_demand,
 )
 from .core.warmup import (
@@ -903,7 +904,11 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         entity = self._config.get(CONF_MAX_FLOW_ENTITY)
         known = store.get("max_flow_good") or {}
         if d.max_flow is not None:
-            if known != (good := {"entity": entity, "value": d.max_flow}):
+            # A dial at "off" is not a limit to go by later. The earlier limit is dropped too:
+            # should the entity then go missing, nothing is sent until it is back.
+            off = d.max_flow < self._manual_hold_params().off_below
+            good = None if off else {"entity": entity, "value": d.max_flow}
+            if store.get("max_flow_good") != good:
                 store.set("max_flow_good", good)
         elif entity:
             d.max_flow_source = "missing"
@@ -937,7 +942,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         if value is None:
             at = memory.last_written_at
             ours = at is not None and timedelta(0) <= now - at <= DRIVING_AGE
-            value = memory.last_written_setpoint if ours else live
+            off = live < self._manual_hold_params().off_below
+            # A boiler turned off by hand has no flow to keep: use our last one, if any.
+            value = memory.last_written_setpoint if ours or off else live
         self._store.set("hold_setpoint", value)
         return value
 
@@ -955,7 +962,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
     def _manual_hold_params(self) -> ManualHoldParams:
         return ManualHoldParams(
-            hold_minutes=self._opt(CONF_MANUAL_HOLD_MINUTES, DEFAULT_MANUAL_HOLD_MINUTES)
+            hold_minutes=self._opt(CONF_MANUAL_HOLD_MINUTES, DEFAULT_MANUAL_HOLD_MINUTES),
+            off_below=self._opt(CONF_FLOW_MIN, DEFAULT_FLOW_MIN),
         )
 
     # ------------------------------------------------------------------
@@ -1864,16 +1872,14 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
         # Confirm device readback separately from a successful HA service call.
         memory = self._hub.write_memory()
+        # Nothing sent yet since a start, a change of mode or a stand-down.
+        untried = self._confirmed_target is None and self._pending_since is None
         if (
             memory.last_written_setpoint is not None
             and abs(d.live_setpoint - memory.last_written_setpoint) <= 0.5
         ):
             self._confirmed_target, self._pending_since = memory.last_written_setpoint, None
-        elif (
-            memory.last_written_setpoint is not None
-            and self._confirmed_target is None
-            and self._pending_since is None
-        ):
+        elif memory.last_written_setpoint is not None and untried:
             self._pending_since = now
         confirmed = self._pending_since is None and self._confirmed_target is not None
         d.confirmed_setpoint = self._confirmed_target
@@ -1886,22 +1892,34 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         )
         if self._pending_since and now - self._pending_since >= timedelta(minutes=3):
             d.write_status = "unconfirmed_readback"
-        manual = False
-        if driving:
+        manual = off = False
+        hold_params = self._manual_hold_params()
+        if d.max_flow is not None and d.max_flow < hold_params.off_below:
+            # The dial is at "off": no write is possible, and what the setpoint shows now or
+            # when the dial is turned back up is not a flow set by hand.
+            self._forget_setpoint()
+        elif driving:
+            was_off = is_off(self._manual_hold_state, hold_params)
+            low = d.live_setpoint < hold_params.off_below
             manual, self._manual_hold_state = detect_manual_hold(
-                d.live_setpoint if confirmed else None,
+                d.live_setpoint if confirmed or was_off or (untried and low) else None,
                 memory.last_written_setpoint,
                 d.max_flow,
                 now,
                 self._manual_hold_state,
-                self._manual_hold_params(),
+                hold_params,
                 tuple(v for v, at in self._own_values if now - at < OWN_VALUE_AGE),
             )
+            off = manual and is_off(self._manual_hold_state, hold_params)
+            if was_off and not manual:
+                # Start afresh: judge the setpoint again once our next write shows.
+                self._confirmed_target, self._pending_since = None, now
         # A flow that is kept whatever the curve says: set by hand, or the ``hold`` mode's.
-        kept = self._manual_hold_state.value if manual else None
+        kept = self._manual_hold_state.value if manual and not off else None
         if override == OVERRIDE_HOLD:
             kept = self._held_setpoint(kept, d.live_setpoint, memory, now)
-            manual, self._manual_hold_state = False, ManualHoldState()
+            if not off:
+                manual, self._manual_hold_state = False, ManualHoldState()
         elif self._store.get("hold_setpoint") is not None and (
             # Not while the mode itself is still being restored after a start.
             self._override != OVERRIDE_HOLD and self._write_guard()
@@ -2057,7 +2075,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             # Entity grid is anchored at its native minimum, even when a
             # configured heating/DHW floor lies between grid points.
             target = effective_target(target, lo, min(hi, regime_max), step)
-            if kept is None and target is not None and target < regime_min:
+            if target is not None and target < regime_min:
                 candidate = effective_target(regime_min + step / 2, lo, min(hi, regime_max), step)
                 target = candidate if candidate is not None and candidate >= regime_min else None
             if target is None:
@@ -2124,6 +2142,10 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             and policy_memory.last_written_setpoint is not None
             and policy_memory.last_written_setpoint < d.cylinder_target + 5
         )
+        if off:
+            # Turned off by hand: never written over while it shows, nor repeated.
+            disabled.append("flow set below the heating minimum by hand: taken as off, no writes")
+            target = None
         decision = decide_write(
             mode,
             target,

@@ -90,6 +90,11 @@ def infer_dhw_demand(
 # ---------------------------------------------------------------------------
 
 
+def is_off(state: ManualHoldState, params: ManualHoldParams) -> bool:
+    """Whether the hand-set value noted is "off" rather than a flow to keep."""
+    return state.value is not None and state.value < params.off_below
+
+
 def detect_manual_hold(
     current_value: float | None,
     last_written: float | None,
@@ -109,14 +114,21 @@ def detect_manual_hold(
     ignored, as is one of `own_values` (targets we sent in the last minutes, which a slow
     or timed-out readback can still show). The select and the enable switch end a hold.
     Pass `current_value=None` while a write of ours is still unconfirmed.
+
+    A value below `params.off_below` means the boiler was turned off by hand (the front
+    dial at 0). The caller must then write nothing. It ends as soon as the live value is a
+    flow temperature again, which is the dial being restored and not a new value to keep.
     """
 
     def near(a, b):
         return a is not None and b is not None and abs(a - b) <= params.tolerance
 
+    off = current_value is not None and current_value < params.off_below
+    if is_off(state, params) and current_value is not None and not off:
+        return False, ManualHoldState()
     changed = (
         current_value is not None
-        and last_written is not None
+        and (off or last_written is not None)
         and not near(current_value, last_written)
         and not near(current_value, dial_value)
         and not any(near(current_value, own) for own in own_values)

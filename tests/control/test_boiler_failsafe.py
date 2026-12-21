@@ -211,6 +211,103 @@ async def test_hold_mode_keeps_sending_the_flow_it_started_with(hass, freezer):
     assert calls[-1]["value"] != 45 and c._store.get("hold_setpoint") is None
 
 
+# -- the boiler turned off by hand ------------------------------------------------------
+
+
+async def dial(hass, c, freezer, setpoint=None, maximum=None):
+    """One cycle after either reading of the front dial changed."""
+    if setpoint is not None:
+        hass.states.async_set(SETPOINT, setpoint, {"min": 0})
+    if maximum is not None:
+        hass.states.async_set("number.dial", maximum)
+    await cycles(hass, c, freezer, 1)
+
+
+@pytest.mark.parametrize("mode", ["auto", "hold"])
+@pytest.mark.parametrize("off_first", ["setpoint", "maximum"])
+@pytest.mark.parametrize("on_first", ["setpoint", "maximum"])
+async def test_a_dial_turned_off_is_left_alone_until_turned_back_up(
+    hass, freezer, mode, off_first, on_first
+):
+    c, calls = await auto(hass)
+    c.override = mode
+    await cycles(hass, c, freezer, 5)
+    sent = len(calls)
+    # The two readings follow the dial one or more cycles apart, in either order.
+    await dial(hass, c, freezer, **{off_first: 0})
+    await cycles(hass, c, freezer, 3)
+    await dial(hass, c, freezer, setpoint=0, maximum=0)
+    await cycles(hass, c, freezer, 50)
+    assert len(calls) == sent and hass.states.get(SETPOINT).state == "0"
+    assert c.data.write_status == "suspended"
+    await dial(hass, c, freezer, **{on_first: DIAL})
+    assert len(calls) == sent
+    await dial(hass, c, freezer, setpoint=DIAL, maximum=DIAL)
+    await cycles(hass, c, freezer, 2)
+    assert {x["value"] for x in calls[sent:]} == {55} and not c.data.manual_hold_active
+
+
+async def test_off_without_a_change_of_limit_ends_with_the_setpoint_or_the_hold(hass, freezer):
+    c, calls = await auto(hass)
+    sent = len(calls)
+    await dial(hass, c, freezer, setpoint=0)
+    hass.states.async_set("sensor.hw_relay_demand", 100)  # nor for hot water
+    await cycles(hass, c, freezer, 10)
+    hass.states.async_set("sensor.hw_relay_demand", 0)
+    await dial(hass, c, freezer, setpoint=10)  # still off
+    assert len(calls) == sent and c.data.manual_hold_active
+    assert any("taken as off" in x for x in c.data.disabled_features)
+    # Turned up to anything but the known limit: normal control, not a flow to keep.
+    await dial(hass, c, freezer, setpoint=60)
+    assert calls[-1]["value"] == 55 and not c.data.manual_hold_active
+    await cycles(hass, c, freezer, 2)
+    sent = len(calls)
+    await dial(hass, c, freezer, setpoint=0)
+    await cycles(hass, c, freezer, 28)
+    assert len(calls) == sent
+    await cycles(hass, c, freezer, 3)
+    assert calls[-1]["value"] == 55 and not c.data.manual_hold_active
+
+
+async def test_a_running_manual_hold_gives_way_to_off(hass, freezer):
+    c, calls = await auto(hass)
+    await dial(hass, c, freezer, setpoint=47)
+    assert calls[-1]["value"] == 47
+    sent = len(calls)
+    # The limit first: 0 is not sent as the capped value.
+    await dial(hass, c, freezer, setpoint=47, maximum=0)
+    await dial(hass, c, freezer, setpoint=0)
+    assert len(calls) == sent
+
+
+async def test_hold_chosen_while_the_boiler_is_off_does_not_keep_off(hass, freezer):
+    c, calls = await auto(hass)
+    c.override = "shadow"
+    await cycles(hass, c, freezer, 5)
+    hass.states.async_set(SETPOINT, 0)
+    c.override = "hold"
+    sent = len(calls)
+    await cycles(hass, c, freezer, 5)
+    assert len(calls) == sent and c._store.get("hold_setpoint") == 55
+    await dial(hass, c, freezer, setpoint=DIAL)
+    await cycles(hass, c, freezer, 5)
+    assert {x["value"] for x in calls[sent:]} == {55}
+
+
+async def test_a_maximum_of_zero_is_never_the_last_known_limit(hass, freezer):
+    c, calls = await auto(hass)
+    assert c._store.get("max_flow_good")["value"] == DIAL
+    await dial(hass, c, freezer, setpoint=0, maximum=0)
+    assert c._store.get("max_flow_good") is None
+    sent = len(calls)
+    await dial(hass, c, freezer, maximum="unavailable")
+    # Neither 0 nor the limit from before the dial was turned off.
+    assert c.data.max_flow is None and c.data.max_flow_source == "missing"
+    assert len(calls) == sent
+    await dial(hass, c, freezer, setpoint=DIAL, maximum=DIAL)
+    assert calls[-1]["value"] == 55 and c._store.get("max_flow_good")["value"] == DIAL
+
+
 # -- the burner's minimum period --------------------------------------------------------
 
 
