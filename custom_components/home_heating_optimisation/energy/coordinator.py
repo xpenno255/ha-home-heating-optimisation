@@ -129,6 +129,12 @@ class EnergyStore:
             self.status = "storage_read_only"
             LOGGER.exception("Energy history could not be loaded; preserving the existing file")
 
+    def rename_entity(self, old, new):
+        """Follow a renamed meter entity, so its history and last reading stay its own."""
+        for item in [*(self.signature or []), *self.last_readings.values()]:
+            if isinstance(item, dict) and item.get("entity") == old:
+                item["entity"] = new
+
     def append(self, bucket):
         if self.buckets and self.buckets[-1]["time"] == bucket["time"]:
             self.buckets[-1] = bucket

@@ -20,10 +20,19 @@ from typing import Any, Mapping
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
+from .advisor.evidence import TASKS
 from .analytics.observations import ROOM_INTENT
 from .const import DOMAIN, SYSTEM_SOURCES
+from .control.away import SECTION as AWAY_SECTION
+from .control.boiler.dhw_policy import SECTION as DHW_BOILER_SECTION
+from .control.boiler.warmup_policy import SECTION as WARMUP_SECTION
+from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
+from .dhw.cutoff_policy import ENTITY_FIELDS as CUTOFF_FIELDS
+from .dhw.cutoff_policy import SECTION as CUTOFF_SECTION
 from .dhw.policy import ENTITY_FIELDS as DHW_FIELDS
 from .dhw.policy import SECTION as DHW_SECTION
+from .optimum.policy import SECTION as OPTIMUM_SECTION
+from .optimum.preheat_policy import SECTION as PREHEAT_SECTION
 
 # The key is intentionally outside hass.data[DOMAIN].  Controls temporarily
 # own that value during setup and replace it with their runtime namespace.
@@ -84,6 +93,26 @@ BOILER_FIELDS = (
     "room_climate_entities",
 )
 
+# Every other options section and the fields in it that hold entity IDs. An empty tuple
+# states that the section holds none; tests/test_source_identity.py compares this table
+# with the options forms, so a new section or entity field cannot be forgotten.
+SECTION_FIELDS = {
+    "advisor": (*TASKS, "followup"),
+    "gateways": ("gateway_entities",),
+    "scorecard": ("globe_entity",),
+    # The meters are a list of their own; see update_source_references.
+    "energy": ("billing_meter",),
+    AWAY_SECTION: ("people", "work_zones"),
+    # A persisted DHW transaction follows its actuator by registry id instead.
+    DHW_SECTION: DHW_FIELDS,
+    CUTOFF_SECTION: (*CUTOFF_FIELDS, "cloud_entity"),
+    DHW_BOILER_SECTION: ("anticycle_entity",),
+    OPTIMUM_SECTION: ("forecast_entity",),
+    PREHEAT_SECTION: (),
+    WARMUP_SECTION: (),
+    SENSOR_WATCH_SECTION: (),
+}
+
 
 def _replace_field(mapping: dict[str, Any], key: str, old: str, new: str) -> bool:
     """Replace an entity ID in one allowlisted scalar or list field."""
@@ -143,8 +172,11 @@ def update_source_references(
         if isinstance(boiler, dict):
             _replace_fields(boiler.get("config"), BOILER_FIELDS, old_entity_id, new_entity_id)
 
-    # A persisted DHW transaction follows its actuator by registry id instead.
-    _replace_fields(updated.get(DHW_SECTION), DHW_FIELDS, old_entity_id, new_entity_id)
+    for section, fields in SECTION_FIELDS.items():
+        _replace_fields(updated.get(section), fields, old_entity_id, new_entity_id)
+    energy = updated.get("energy")
+    for meter in (energy.get("meters") or []) if isinstance(energy, dict) else []:
+        _replace_fields(meter, ("entity",), old_entity_id, new_entity_id)
 
     # mqtt_sources contains discovered bindings.  The topic and field are
     # retained because a registry rename does not change MQTT transport.
@@ -204,6 +236,11 @@ async def async_handle_entity_registry_updated(hass: HomeAssistant, event: Event
         options_changed = new_options != options
         if not data_changed and not options_changed:
             continue
+        # The metered history belongs to the meter, not to its name: carry the name over so
+        # the reload does not take it for a different meter and start again.
+        energy = getattr(getattr(entry, "runtime_data", None), "energy", None)
+        if energy is not None:
+            energy.store.rename_entity(old, new)
         kwargs = {}
         if data_changed:
             kwargs["data"] = new_data
