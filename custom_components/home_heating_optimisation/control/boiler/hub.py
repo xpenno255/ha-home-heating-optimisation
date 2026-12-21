@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from homeassistant.util import dt as dt_util
 
 from .const import CYCLING_WINDOW_MINUTES, RETURN_FRESHNESS_MINUTES
-from .core.model import DhwCyclingState, WriteMemory
+from .core.model import WriteMemory
 from .store import BFCStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,6 +24,23 @@ DEMAND_FILTER_TAU_MINUTES = 10.0
 # Below this the EMA is indistinguishable from zero demand; snap so the
 # sensor doesn't sit on denormal residue (e.g. 2.8e-148) for hours.
 DEMAND_FILTER_ZERO_SNAP = 0.1
+# The store holds a week of burns and efficiency figures, too much to rewrite every minute.
+# It is written at once when anything else in it changes, otherwise at this interval, and
+# when Home Assistant stops. Short enough that the start-up hold (a target written in the
+# last 15 minutes) still works after a crash.
+SAVE_INTERVAL = timedelta(minutes=10)
+ROUTINE_KEYS = frozenset(
+    {
+        "last_written_at",
+        "demand_filtered",
+        "efficiency_buckets",
+        "burn_log",
+        "last_burn_efficiency",
+        "last_burn_ended_at",
+        "catchup_tracks_at",
+        "outdoor_good",
+    }
+)
 
 
 @dataclass
@@ -48,14 +65,12 @@ class BoilerFlowHub:
     last_written_at: datetime | None = None
     last_target_change: datetime | None = None
 
-    # DHW cycling guard state
-    dhw_cycling: DhwCyclingState = field(default_factory=DhwCyclingState)
-
-    global_enabled: bool = True
     burn_started_at: datetime | None = None
     last_burn_seconds: float | None = None
     last_stop_reason: str = "unknown"
-    last_burner_power: float | None = None
+
+    _saved_at: datetime | None = field(default=None, repr=False)
+    _saved_state: dict | None = field(default=None, repr=False)
 
     # ------------------------------------------------------------------
     def load(self) -> None:
@@ -71,9 +86,6 @@ class BoilerFlowHub:
         self.last_target_change = dt_util.as_utc(parsed_change) if parsed_change else None
         df = self.store.get("demand_filtered")
         self.demand_filtered = float(df) if df is not None else None
-        # v0.3 retires automatic cycling interventions. Old holds must never
-        # survive an upgrade and prevent a cylinder charge completing.
-        self.dhw_cycling = DhwCyclingState()
         if self.store.get("control_version", 0) < 3:
             self.last_written_setpoint = None
             self.last_written_at = self.last_target_change = None
@@ -91,14 +103,6 @@ class BoilerFlowHub:
             self.last_target_change.isoformat() if self.last_target_change else None,
         )
         self.store.set("demand_filtered", self.demand_filtered)
-        self.store.set("dhw_cycling_attempts", self.dhw_cycling.attempts)
-        self.store.set("dhw_cycling_holding", self.dhw_cycling.holding)
-        self.store.set(
-            "dhw_cycling_last_intervention_at",
-            self.dhw_cycling.last_intervention_at.isoformat()
-            if self.dhw_cycling.last_intervention_at
-            else None,
-        )
 
     # ------------------------------------------------------------------
     def sample_demand(self, raw: float | None, now: datetime) -> float | None:
@@ -159,19 +163,6 @@ class BoilerFlowHub:
         self._toggle_times = [t for t in self._toggle_times if t >= cutoff]
         return len(self._toggle_times)
 
-    def ignitions_since(self, since: datetime | None, now: datetime) -> int:
-        """Ignition count in the trailing window that occurred strictly after
-        `since` (v0.2.1 review fix 3a: the DHW cycling guard's last
-        intervention), or the whole window's count when `since` is None (no
-        intervention yet). Used instead of `cycles_10min` for the DHW cycling
-        guard so a single batch of ignitions cannot re-trigger an attempt on
-        every 60 s poll while it ages out of the window."""
-        cutoff = now - timedelta(minutes=CYCLING_WINDOW_MINUTES)
-        self._toggle_times = [t for t in self._toggle_times if t >= cutoff]
-        if since is None:
-            return len(self._toggle_times)
-        return len([t for t in self._toggle_times if t > since])
-
     def sample_return(
         self, value: float | None, last_reported: datetime | None, now: datetime
     ) -> tuple[float | None, bool]:
@@ -207,11 +198,18 @@ class BoilerFlowHub:
             last_target_change=self.last_target_change,
         )
 
-    def set_dhw_cycling(self, state: DhwCyclingState) -> None:
-        self.dhw_cycling = state
+    async def async_save(self, now: datetime | None = None) -> None:
+        """Save the store when due (see SAVE_INTERVAL); always when ``now`` is not given."""
         self._persist()
-
-    async def async_save(self) -> None:
-        self._persist()
-        if self.store is not None:
-            await self.store.async_save()
+        if self.store is None:
+            return
+        state = self.store.without(ROUTINE_KEYS)
+        if (
+            now is not None
+            and self._saved_at is not None
+            and timedelta(0) <= now - self._saved_at < SAVE_INTERVAL
+            and state == self._saved_state
+        ):
+            return
+        await self.store.async_save()
+        self._saved_at, self._saved_state = now or dt_util.utcnow(), state

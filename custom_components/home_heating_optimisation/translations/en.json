@@ -205,7 +205,6 @@
           "flow_max": "Maximum heating flow",
           "dhw_flow_min": "Minimum hot-water flow",
           "dhw_flow_max": "Maximum hot-water flow",
-          "dhw_return_ceiling": "Hot-water return ceiling",
           "min_hold_minutes": "Minimum setpoint hold",
           "manual_hold_minutes": "Manual-change hold",
           "dhw_target": "Hot-water cylinder target",
@@ -1171,6 +1170,18 @@
     "dhw_schedule_restore": {
       "title": "DHW target could not be restored",
       "description": "The DHW target schedule could not confirm that {entity} returned to {target} \u00b0C. Check the stored hot water setpoint in Evohome and set it back manually if needed. The schedule keeps trying and clears this when the normal target is observed."
+    },
+    "dhw_weekly_incomplete": {
+      "title": "Weekly hot water session did not complete",
+      "description": "The weekly hot water session of {day} did not complete ({outcome}), so the cylinder was not confirmed at {target} \u00b0C that week. Check that Evohome's hot water schedule is on during the session and, if you want it heated now, use visitor mode or a hot water boost. This clears when a session next completes."
+    },
+    "boiler_outdoor_missing": {
+      "title": "Outdoor temperature missing for the boiler",
+      "description": "{entity} has given no usable reading for an hour. The flow temperature is being set from the last reading at first, and then as if it were 0 \u00b0C outside. Heating carries on. Check the outdoor temperature source."
+    },
+    "boiler_max_flow_missing": {
+      "title": "Boiler maximum flow temperature missing",
+      "description": "{entity} has given no usable value for an hour. The last known limit is used where there is one; without one no flow temperature is sent and the boiler runs at its own dial setting. Check the boiler gateway."
     },
     "room_sensor_silent": {
       "title": "{room}: room sensor not reporting",

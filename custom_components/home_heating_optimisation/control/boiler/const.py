@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 DOMAIN = "home_heating_optimisation"
-VERSION = "0.3.0"
 
 # Supervision bounds (seconds); see comfort/const.py for the rationale.
 ACTUATOR_CALL_TIMEOUT = 30.0
@@ -26,18 +25,6 @@ CONF_CYLINDER_TEMP_ENTITY = "cylinder_temp_entity"  # sensor.cylinder_temperatur
 CONF_MAX_FLOW_ENTITY = "max_flow_entity"  # number.boiler_heatingtemp
 CONF_ZONE_DEMAND_ENTITIES = "zone_demand_entities"  # sensor.zone_heat_demand (multiple)
 
-OPTIONAL_ENTITY_KEYS = (
-    CONF_CURRENT_FLOW_ENTITY,
-    CONF_RETURN_TEMP_ENTITY,
-    CONF_HEATING_ACTIVE_ENTITY,
-    CONF_BURNER_POWER_ENTITY,
-    CONF_HEAT_DEMAND_ENTITY,
-    CONF_HW_RELAY_DEMAND_ENTITY,
-    CONF_CYLINDER_TEMP_ENTITY,
-    CONF_MAX_FLOW_ENTITY,
-    CONF_ZONE_DEMAND_ENTITIES,
-)
-
 # ---------------------------------------------------------------------------
 # Options-flow tunables (§3, "remaining tunables")
 # ---------------------------------------------------------------------------
@@ -49,22 +36,10 @@ CONF_DHW_FLOW_MIN = "dhw_flow_min"
 DEFAULT_DHW_FLOW_MIN = 55.0
 CONF_DHW_FLOW_MAX = "dhw_flow_max"
 DEFAULT_DHW_FLOW_MAX = 70.0
-CONF_DHW_RETURN_CEILING = "dhw_return_ceiling"
-DEFAULT_DHW_RETURN_CEILING = 60.0
 CONF_MIN_HOLD_MINUTES = "min_hold_minutes"
 DEFAULT_MIN_HOLD_MINUTES = 10.0
 CONF_MANUAL_HOLD_MINUTES = "manual_hold_minutes"
 DEFAULT_MANUAL_HOLD_MINUTES = 30.0
-
-OPTIONS_TUNABLE_KEYS = (
-    CONF_FLOW_MIN,
-    CONF_FLOW_MAX,
-    CONF_DHW_FLOW_MIN,
-    CONF_DHW_FLOW_MAX,
-    CONF_DHW_RETURN_CEILING,
-    CONF_MIN_HOLD_MINUTES,
-    CONF_MANUAL_HOLD_MINUTES,
-)
 
 # ---------------------------------------------------------------------------
 # Number entities (§4) — live tunables, defaults from §3
@@ -94,7 +69,6 @@ DEFAULT_OVERRIDE = OVERRIDE_SHADOW
 UPDATE_INTERVAL_SECONDS = 60
 RETURN_FRESHNESS_MINUTES = 10.0
 CYCLING_WINDOW_MINUTES = 10.0
-CYCLING_TOGGLE_THRESHOLD = 3
 
 # v0.3 completion, input validity and diagnostic feedback.
 CONF_CYLINDER_TARGET_ENTITY = "cylinder_target_entity"
@@ -111,8 +85,8 @@ DEFAULT_DHW_PROGRESS_MINUTES = 30.0
 DEFAULT_DHW_TIMEOUT_MINUTES = 120.0
 DEFAULT_INPUT_FRESHNESS_MINUTES = 30.0
 DEFAULT_OUTDOOR_FRESHNESS_MINUTES = 120.0
-OPTIONAL_ENTITY_KEYS += (
-    CONF_CYLINDER_TARGET_ENTITY,
-    CONF_ROOM_CLIMATE_ENTITIES,
-    CONF_BOILER_RELAY_ENTITY,
-)
+# Used once the outdoor reading has been missing for longer than its freshness limit: a
+# cold day, so that rooms stay warm, yet well below the boiler's own dial temperature.
+OUTDOOR_FALLBACK_C = 0.0
+# How long an input the boiler needs may be missing before a repair is raised.
+MISSING_INPUT_REPAIR_MINUTES = 60

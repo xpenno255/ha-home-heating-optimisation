@@ -610,7 +610,6 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
             ("flow_max", BOILER_DEFAULTS["flow_max"], 25, 90),
             ("dhw_flow_min", BOILER_DEFAULTS["dhw_flow_min"], 30, 90),
             ("dhw_flow_max", BOILER_DEFAULTS["dhw_flow_max"], 35, 90),
-            ("dhw_return_ceiling", BOILER_DEFAULTS["dhw_return_ceiling"], 20, 80),
             ("min_hold_minutes", BOILER_DEFAULTS["min_hold_minutes"], 0, 120),
             ("manual_hold_minutes", BOILER_DEFAULTS["manual_hold_minutes"], 0, 1440),
             ("dhw_target", BOILER_DEFAULTS["dhw_target"], 35, 80),

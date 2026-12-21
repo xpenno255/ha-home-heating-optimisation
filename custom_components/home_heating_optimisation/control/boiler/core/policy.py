@@ -97,29 +97,37 @@ def detect_manual_hold(
     now: datetime,
     state: ManualHoldState,
     params: ManualHoldParams = ManualHoldParams(),
+    own_values: tuple[float, ...] = (),
 ) -> tuple[bool, ManualHoldState]:
-    """True while the live setpoint differs from what we last wrote, for up to
-    `hold_minutes`. Without a live reading or a prior write we cannot tell.
+    """Whether a flow set by hand is being kept, and its state (with the value to keep).
 
-    v0.2 field finding: the boiler silently reverts `selflowtemp` to the dial
-    value (the max-flow entity, front panel, 70 C in the owner's install) within
-    about 2 minutes of nothing rewriting it. That revert is boiler behaviour,
-    never a manual hold, so a live value that differs from what we wrote is only
-    treated as a manual change if it *also* differs from the current dial value.
-    A genuine hand-turn to exactly the dial value is therefore deliberately
-    indistinguishable from a revert and is ignored here — the enable switch /
-    override select is the escape hatch for that edge case.
+    It starts when the live setpoint differs from what we last wrote, and lasts
+    `hold_minutes`; another hand-set value meanwhile starts it again. The caller keeps
+    writing `state.value` for that long: the boiler reverts `selflowtemp` to the dial
+    value (the max-flow entity) within about 2 minutes of nothing rewriting it. That
+    revert is boiler behaviour, never a hand change, so a live value equal to the dial is
+    ignored, as is one of `own_values` (targets we sent in the last minutes, which a slow
+    or timed-out readback can still show). The select and the enable switch end a hold.
+    Pass `current_value=None` while a write of ours is still unconfirmed.
     """
-    if current_value is None or last_written is None:
-        return False, ManualHoldState(None)
-    if abs(current_value - last_written) <= params.tolerance:
-        return False, ManualHoldState(None)
-    if dial_value is not None and abs(current_value - dial_value) <= params.tolerance:
-        return False, ManualHoldState(None)  # revert-to-dial, not a manual change
-    since = state.detected_at or now
-    if now - since < timedelta(minutes=params.hold_minutes):
-        return True, ManualHoldState(since)
-    return False, ManualHoldState(None)  # hold expired: resume
+
+    def near(a, b):
+        return a is not None and b is not None and abs(a - b) <= params.tolerance
+
+    changed = (
+        current_value is not None
+        and last_written is not None
+        and not near(current_value, last_written)
+        and not near(current_value, dial_value)
+        and not any(near(current_value, own) for own in own_values)
+    )
+    if changed and not near(current_value, state.value):
+        state = ManualHoldState(now, current_value)
+    if state.detected_at is None or now - state.detected_at >= timedelta(
+        minutes=params.hold_minutes
+    ):
+        return False, ManualHoldState()
+    return True, state
 
 
 # ---------------------------------------------------------------------------
@@ -164,17 +172,14 @@ def decide_write(
     now gate whether the TARGET may change, not whether a write happens. In auto
     mode, once a mode is reached that should be driving the boiler (heating, dhw,
     dhw_and_heating, or idle parked at the curve value) we call `number.set_value`
-    every cycle, re-asserting the current target even when it has not changed.
+    every cycle, re-asserting the current target even when it has not changed. The same
+    goes for a hand-set value being kept and for the `hold` override: without a write the
+    boiler would fall back to the dial. The caller passes the kept value as `target`.
     """
     if mode is Mode.OFF:
         return Decision(mode, Action.NONE, None, "integration disabled", None, memory)
     if target is None:
         return Decision(mode, Action.NONE, None, "no target computed", None, memory)
-    if mode is Mode.MANUAL_HOLD:
-        return Decision(
-            mode, Action.NONE, None, "manual hold: selflowtemp set by hand", target, memory
-        )
-
     target_changed = should_write(target, memory, now, hysteresis_params, exempt=exempt_hysteresis)
     write_value = (
         target
@@ -191,7 +196,9 @@ def decide_write(
         if target_changed
         else f"mode={mode.value}; re-asserting unchanged target"
     )
-    if override is not Override.AUTO:
+    if override is Override.HOLD:
+        reason = f"hold: keeping the flow target; {reason}"
+    if override is Override.SHADOW:
         # The caller maintains separate virtual memory for shadow operation.
         return Decision(
             mode,
