@@ -3,3 +3,5 @@ pytest-homeassistant-custom-component==0.13.363
 pytest==9.0.3
 pytest-asyncio==1.4.0
 ruff==0.16.7
+# Not pinned by Home Assistant itself; the test helpers fail with 10.0.
+habluetooth==7.0.0

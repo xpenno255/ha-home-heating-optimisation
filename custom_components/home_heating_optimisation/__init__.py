@@ -23,10 +23,10 @@ from .gateway.monitor import GatewayMonitor
 from .journal.coordinator import Journal
 from .observations import watched_entities
 from .optimum.coordinator import Optimum
+from .retired_trials import async_restore as async_restore_trials
 from .scorecard.coordinator import Scorecard
 from .services import async_register_services
 from .source_identity import async_register_source_identity
-from .trials.coordinator import Trials
 
 LOGGER = logging.getLogger(__name__)
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -67,9 +67,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     await coordinator.telemetry.start()
     entry.async_on_unload(coordinator.telemetry.stop)
     await coordinator.controls.initialise()
-    # Any trial persisted as running is rolled back here; a restart never resumes one.
-    coordinator.trials = Trials(hass, entry, coordinator)
-    await coordinator.trials.initialise()
+    # Trials are gone; one that an earlier release left running gives its value back here.
+    await async_restore_trials(hass, entry, coordinator)
     # Always loaded, even when disabled, so a persisted DHW elevation is still restored.
     coordinator.dhw = DhwSchedule(hass, entry, coordinator)
     await coordinator.dhw.initialise()
@@ -123,6 +122,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
             room_id = entity.unique_id[len(prefix) :].split(":", 1)[0]
             if room_id not in valid_rooms:
                 registry.async_remove(entity.entity_id)
+        elif entity.unique_id == f"{entry.entry_id}:system:trials":
+            registry.async_remove(entity.entity_id)  # removed with the trials in v0.41.0
         elif entity.unique_id.startswith(energy_prefix):
             # Meters are explicit configuration; removed meters leave no orphan entity.
             if entity.unique_id[len(energy_prefix) - len("energy_") :] not in energy_keys:
@@ -131,7 +132,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     coordinator.start(entry)
     coordinator.telemetry.listeners.append(lambda: coordinator.changed(None))
     await coordinator.controls.start()
-    coordinator.trials.start()
     coordinator.dhw.start()
     coordinator.dhw_cutoff.start()
     coordinator.optimum.start()
@@ -156,9 +156,6 @@ async def async_reload(hass: HomeAssistant, entry: HeatingEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
-    # Roll running trials back to baseline while the controllers can still be written.
-    if entry.runtime_data.trials:
-        await entry.runtime_data.trials.stop()
     if entry.runtime_data.dhw:
         await entry.runtime_data.dhw.stop()
     await entry.runtime_data.controls.stop()

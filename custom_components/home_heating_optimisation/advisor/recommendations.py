@@ -347,7 +347,9 @@ class Recommendations:
         if analytics is None:
             return None
         try:
-            stats = analytics.report()["analysis"]["zone_stats"]
+            # Not ``report()``: that copies the whole history, for every recommendation and
+            # every update of the sensors.
+            stats = analytics.data["analysis"]["zone_stats"]
         except Exception:
             return None
         rooms = rec["scope"].get("room_ids") or list(stats)

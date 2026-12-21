@@ -16,6 +16,7 @@ from ..dhw.policy import dhw_config, usable
 from ..optimum.learning import DEFAULT_COAST_UP_K
 from ..optimum.preheat import PreheatRoom
 from ..optimum.preheat_policy import preheat_config
+from ..stopping import async_listen_stop
 from .away import AwayTracker, away_config
 from .boiler.coordinator import BFCCoordinator
 from .boiler.core.warmup import overdrive_k
@@ -599,7 +600,7 @@ class Controls:
             return
         self.hub.restore_complete = True
         self.entry.async_on_unload(
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, self._flush)
+            async_listen_stop(self.hass, self._flush, EVENT_HOMEASSISTANT_FINAL_WRITE)
         )
         self.cycle_watch.start(self.config["boiler"]["config"])
         for c in self.rooms.values():

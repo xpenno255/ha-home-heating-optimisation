@@ -5,6 +5,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.home_heating_optimisation.const import DOMAIN
@@ -376,3 +377,33 @@ async def test_loaded_standalone_setup_reaches_both_shadow_coordinators(
     assert policy.zone_setpoint_max == 24
     assert controls.settings.get("ownership") == "unclaimed"
     assert calls == []
+
+
+async def test_renaming_a_room_renames_its_controller(hass, controlled, sources):  # noqa: F811
+    controlled["control"]["hub"].pop("house_dir")  # not what is tested; needs real files
+    entry, _, _ = await start(hass, controlled)
+    registry = er.async_get(hass)
+
+    def entities():
+        found = er.async_entries_for_config_entry(registry, entry.entry_id)
+        return {e.unique_id: e.entity_id for e in found}
+
+    before = entities()
+
+    async def save(name):
+        flow = await hass.config_entries.options.async_init(entry.entry_id)
+        for data in (
+            {"next_step_id": "mapping"},
+            {"zones": ["climate.study"]},
+            {"name": name},
+            {},
+        ):
+            flow = await hass.config_entries.options.async_configure(flow["flow_id"], data)
+        assert flow["type"] == "create_entry"
+        await hass.async_block_till_done()
+        return entry.runtime_data.controls.rooms["study"].room_name
+
+    # Saved without a new name: the controller keeps the one it was given.
+    assert await save("Study") == "Living room"
+    assert await save("Snug") == "Snug"
+    assert entities() == before

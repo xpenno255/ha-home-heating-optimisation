@@ -1,13 +1,23 @@
 """Stable identities and common observation attributes."""
 
+from datetime import timedelta
+
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, NAME, VERSION
+from .observations import Reading
+
+# A source that repeats the same value only moves ``source_reported_at``. Publishing every
+# one of those would store a Recorder row each time, so an unchanged reading is published
+# again at most this often. `quality` still changes at once when a source goes silent.
+REPEAT_PUBLISH = timedelta(minutes=5)
 
 
 class HeatingEntity(CoordinatorEntity):
     _attr_has_entity_name = True
+    _published = None
 
     def __init__(self, coordinator, entry, key, room=None):
         super().__init__(coordinator)
@@ -34,6 +44,24 @@ class HeatingEntity(CoordinatorEntity):
         if self.room_id:
             return getattr(self.room, self.key) if self.key != "deficit" else None
         return self.coordinator.data.system.get(self.key)
+
+    @callback
+    def _handle_coordinator_update(self):
+        reading = self.reading
+        available, last = self._published or (None, None)
+        if (
+            isinstance(reading, Reading)
+            and isinstance(last, Reading)
+            and available == self.available
+            and (reading.value, reading.quality, reading.source)
+            == (last.value, last.quality, last.source)
+            and reading.reported_at is not None
+            and last.reported_at is not None
+            and reading.reported_at - last.reported_at < REPEAT_PUBLISH
+        ):
+            return
+        self._published = (self.available, reading)
+        super()._handle_coordinator_update()
 
     @property
     def extra_state_attributes(self):
