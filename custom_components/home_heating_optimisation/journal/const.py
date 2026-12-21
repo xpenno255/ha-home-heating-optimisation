@@ -5,7 +5,7 @@ STORE_NAME = "journal"
 # Everyday controller traffic has its own cap, so that however much of it there is the rarer
 # kinds (pre-heats, overrides, hot water and the like) keep their full thirty days.
 ROUTINE_KINDS = ("decision", "readback", "command_requested", "command_sent", "command_result")
-MAX_EVENTS = 24_000  # routine kinds
+MAX_EVENTS = 32_000  # routine kinds
 MAX_RARE_EVENTS = 12_000  # all the others together
 RETENTION_SECONDS = 30 * 86400
 SAVE_DELAY_SECONDS = 30

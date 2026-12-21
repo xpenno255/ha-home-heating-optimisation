@@ -69,7 +69,7 @@ happen, so a write that is sent and reverted within a minute produces both event
   of an unchanged target (only a successful one; its failures are always kept), and
   repeats of a room write the ownership guard keeps blocking (the first block of each
   command is kept). Target changes, failures, readbacks and manual holds are always
-  recorded. At 4,000 events a day the 32,000-event cap covers eight days.
+  recorded. At 4,000 routine events a day their cap covers eight days.
 - **Debug** records every event. The boiler re-assertion alone adds about 4,300 events
   a day, so this mode retains fewer days.
 
@@ -77,12 +77,20 @@ The level is shown in the journal status sensor attributes and in diagnostics.
 
 ## Persistence, bounds and failure behaviour
 
-Events live in `.storage/home_heating_optimisation.<entry_id>.journal`. Saves are
-debounced: 30 seconds after the last record, on Home Assistant stop and on unload.
-The store keeps at most 32,000 events and 30 days. Older events are pruned at save
-time and `truncated` is reported when the cap dropped events. On load the file is
-validated; an unreadable or unsupported file is preserved untouched and the journal
-runs read-only for that session (`storage_read_only`). A failed save keeps events in
+Since 0.41 events live in daily files in the folder
+`.storage/home_heating_optimisation.<entry_id>.journal_log`; a save adds only the new ones,
+as a line holding a small compressed batch, and a damaged or cut-short line costs only
+itself. A small `…journal_index` file goes with them. Saves are debounced: 30 seconds after
+the last record, on Home Assistant stop and on unload. Events are kept for 30 days, with
+two separate caps: 32,000 for the routine kinds (`decision`, `readback` and the
+`command_…` kinds) and 12,000 for all the others together, so everyday traffic cannot push
+out a pre-heat or an override. `truncated` is reported when a cap dropped events. Files
+past retention are deleted.
+
+The single `…journal` file used before is read once and then left as it is, so 0.40 can
+still start from it; after that it only takes up space. If it is unreadable or
+unsupported it is preserved untouched and the journal runs read-only for that session
+(`storage_read_only`). A failed save keeps events in
 memory (`save_failed`) and is retried with doubling delays (30 s, 1, 2, 4, 8 min
 cap); after ten consecutive failures retries stop until the next record, and a
 successful save resets the count. Recording is synchronous and

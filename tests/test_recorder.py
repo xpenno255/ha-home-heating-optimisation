@@ -38,12 +38,12 @@ async def test_real_recorder_backfill_and_reload(hass, recorder_mock, freezer, c
     await history.task
     assert history.backfill_status == "complete"
     assert any(p["zones"].get("study", {}).get("demand") == 0.7 for p in history.store.observations)
-    old_id = entity_id(hass, entry, "room:study:analytics_coverage")
+    old_id = entity_id(hass, entry, "system:analytics_status")
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     await entry.runtime_data.analytics.task
     assert history.closed
-    assert entity_id(hass, entry, "room:study:analytics_coverage") == old_id
+    assert entity_id(hass, entry, "system:analytics_status") == old_id
     coverage = entry.runtime_data.analytics.data["analysis"]["zone_stats"]["study"][
         "demand_coverage"
     ]

@@ -6,17 +6,20 @@ Enable **Historical analytics** in the integration's system options. Defaults:
 seven-day analysis window, reports every 15 minutes, ±0.3 °C commanded-air comfort
 band, and a 120-minute recovery deadline. The supported window is 3–14 days.
 
-Each room gets temperature/target coverage, demand coverage, time in band, demand
-active share, deficit/overshoot degree hours, observed warm-up rate, successful
-recovery time, recovery success, scored recovery count and matched concurrent
-response ratio. System sensors show analysis status, daily comparison and journal
-count. These are rolling-window values, not accumulating energy counters. Metered
+For each room `get_report` gives temperature/target coverage, demand coverage, time in
+band, demand active share, deficit/overshoot degree hours, observed warm-up rate,
+successful recovery time, recovery success, scored recovery count and matched concurrent
+response ratio; the advisor reads the same figures. Up to 0.40 each was also a sensor per
+room; those are gone since 0.41. System sensors show analysis status, daily comparison and
+journal count. These are rolling-window values, not accumulating energy counters. Metered
 energy, when meters are configured, is recorded separately; see
 [metered energy evidence](energy-evidence.md).
 
-Time-in-band and degree-hour sensors require at least 80% temperature/target
-coverage; demand share requires 80% demand coverage. Below that, sensors and exported
-reports return unknown for those metrics. Recovery metrics describe eligible
+Time in band and degree hours require at least 80% temperature/target coverage; demand
+share requires 80% demand coverage. Below that, the report gives unknown for those
+metrics. In a room HHO controls they are measured against the room's own air goal,
+recorded with each observation since 0.41; earlier observations and other rooms use the
+zone setpoint, which can include a push or be in the thermostat's own terms. Recovery metrics describe eligible
 observed episodes; they are not extrapolated to missing time. A recovery needs a
 known start and five minutes continuously in band. Changed targets, unknown starts
 and missing temperature periods are censored. Afterheat may complete a recovery.
@@ -37,8 +40,8 @@ are required after restart. Unclean Recorder runs use the earlier conservative
 age limits because the exact failure time is not known. The database run table
 is read-only and accessed through Recorder's executor.
 
-Coverage is known-state duration, not proof of fresh physical samples. Reports and
-sensor attributes separately expose `recent_change_coverage` and
+Coverage is known-state duration, not proof of fresh physical samples. Reports
+separately expose `recent_change_coverage` and
 `demand_recent_change_coverage`: the share with a source update within 30 minutes.
 Recorder cannot reconstruct every identical report, so these fields describe
 **changes**, not sample acquisition. A frozen available upstream sensor can remain
@@ -69,12 +72,16 @@ calculation time. Daily comparisons are descriptive and require coverage in both
 
 ## Storage and adjustment journal
 
-The integration owns `.storage/home_heating_optimisation.<entry_id>.history`.
-Version 0.4.0 stores historical collections as compressed JSON inside the atomic HA
-Store envelope. Compression/decompression runs in an executor; old payloads are
-read and migrated. Source files and private external backups are not altered.
-It never reads or changes the live Radiator Analytics store. Keep this file private:
-it contains household history and notes. Downloadable diagnostics contain counts
+Since 0.41 the history is kept in the folder
+`.storage/home_heating_optimisation.<entry_id>.history_log`: one file per UTC day for the
+measurements (`obs-…`) and one for the controller context (`ctx-…`). A save adds only what
+is new, as a line holding a small compressed batch, in an executor. A damaged or cut-short
+line costs only itself. Days past retention are deleted. A small `…history_index` file
+holds the era, the notes and whether the point cap was reached; `…history_imported` holds
+imported eras. The single `…history` file used before is read once and then left as it
+is, so 0.40 can still start from it; after that it only takes up space.
+It never reads or changes the live Radiator Analytics store. Keep these files private:
+they contain household history and notes. Downloadable diagnostics contain counts
 and quality only. Notes are not published in entity attributes or copied into
 Recorder by the integration; service calls can still appear in HA traces/events.
 
@@ -90,9 +97,9 @@ with reports, adjustment actions and clean shutdown. An abrupt stop can lose the
 unsaved interval; Recorder can refill recorded inputs on restart.
 
 Source mappings, temperature unit and observation semantics identify a history
-era. A change rebuilds the current timeline using the new mappings. One prior era
-(up to 50,000 points) remains archived in the private store; it is not analysed or
-exported as current evidence. Further mapping changes replace that archive. Room
+era. A change rebuilds the current timeline using the new mappings. The files of one prior
+era are kept; they are not analysed or exported as current evidence. A further mapping
+change replaces them. Room
 names, report intervals, tolerance and recovery deadline do not change the source
 era: retained observations can be recalculated with those settings.
 

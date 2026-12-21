@@ -1,35 +1,38 @@
-"""Coverage-gated historical sensors with stable room identities."""
+"""What the heating history holds and how two days compare; rooms are in ``get_report``."""
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.const import EntityCategory
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from ..const import DOMAIN, NAME, VERSION
-from .const import MIN_COVERAGE
 
-# key: (unit, required coverage channel). Window totals are not lifetime counters.
-METRICS = {
-    "coverage": ("%", None),
-    "demand_coverage": ("%", None),
-    "within_band": ("%", "coverage"),
-    "duty_cycle": ("%", "demand_coverage"),
-    "deficit_degree_hours": ("K·h", "coverage"),
-    "overshoot_degree_hours": ("K·h", "coverage"),
-    "heating_rate_avg": ("K/h", None),
-    "time_to_setpoint_avg": ("min", None),
-    "setpoint_achievement": ("%", None),
-    "completed_recoveries": (None, None),
-    "response_ratio": (None, None),
-}
+# Up to 0.40 each room also had these as sensors. ``get_report`` and the advisor still carry
+# every figure; only the entities are gone, by exactly these IDs.
+RETIRED_ROOM_KEYS = (
+    "coverage",
+    "demand_coverage",
+    "within_band",
+    "duty_cycle",
+    "deficit_degree_hours",
+    "overshoot_degree_hours",
+    "heating_rate_avg",
+    "time_to_setpoint_avg",
+    "setpoint_achievement",
+    "completed_recoveries",
+    "response_ratio",
+)
 
 
 def create_sensors(coordinator, entry):
+    registry = er.async_get(coordinator.hass)
+    for room in coordinator.config["rooms"]:
+        for key in RETIRED_ROOM_KEYS:
+            unique_id = f"{entry.entry_id}:room:{room['id']}:analytics_{key}"
+            if entity_id := registry.async_get_entity_id("sensor", DOMAIN, unique_id):
+                registry.async_remove(entity_id)
     return [
-        AnalyticsSensor(coordinator, entry, key, room)
-        for room in coordinator.config["rooms"]
-        for key in METRICS
-    ] + [
         AnalyticsSensor(coordinator, entry, key) for key in ("status", "adjustments", "comparison")
     ]
 
@@ -37,15 +40,11 @@ def create_sensors(coordinator, entry):
 class AnalyticsSensor(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator, entry, key, room=None):
+    def __init__(self, coordinator, entry, key):
         super().__init__(coordinator)
         self.key = key
-        self.room_id = room["id"] if room else None
-        suffix = f"room:{self.room_id}:analytics_{key}" if room else f"system:analytics_{key}"
-        self._attr_unique_id = f"{entry.entry_id}:{suffix}"
+        self._attr_unique_id = f"{entry.entry_id}:system:analytics_{key}"
         self._attr_translation_key = f"analytics_{key}"
-        self._attr_translation_placeholders = {"room": room["name"]} if room else {}
-        self._attr_native_unit_of_measurement = METRICS[key][0] if room else None
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
@@ -57,10 +56,6 @@ class AnalyticsSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        if self.room_id:
-            stats = self.coordinator.data["analysis"]["zone_stats"][self.room_id]
-            coverage = METRICS[self.key][1]
-            return None if coverage and stats[coverage] < MIN_COVERAGE else stats[self.key]
         if self.key == "adjustments":
             return len(self.coordinator.store.adjustments)
         if self.key == "comparison":
@@ -70,42 +65,11 @@ class AnalyticsSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         result = self.coordinator.data["analysis"]
-        attrs = {
+        return {
             "window_start": result["window_start"],
             "window_end": result["window_end"],
             "freshness_basis": self.coordinator.config.get(
                 "history_state_policy", "recorded_state"
             ),
+            **self.coordinator.quality(),
         }
-        if self.room_id:
-            stats = result["zone_stats"][self.room_id]
-            attrs.update(
-                {
-                    k: stats[k]
-                    for k in (
-                        "coverage",
-                        "demand_coverage",
-                        "recent_change_coverage",
-                        "demand_recent_change_coverage",
-                        "observed_hours",
-                        "completed_recoveries",
-                        "cancelled_recoveries",
-                        "ongoing_recoveries",
-                    )
-                }
-            )
-            if self.key == "response_ratio":
-                attrs.update(
-                    {
-                        k: stats[k]
-                        for k in (
-                            "matched_pairs",
-                            "matched_days",
-                            "response_status",
-                            "response_interval",
-                        )
-                    }
-                )
-        else:
-            attrs.update(self.coordinator.quality())
-        return attrs

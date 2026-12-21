@@ -217,10 +217,8 @@ async def test_enabled_analytics_report_journal_coverage_and_unload(hass, config
     history = entry.runtime_data.analytics
     await history.task
     assert history.backfill_status == "recorder_unavailable"
-    assert (
-        hass.states.get(entity_id(hass, entry, "room:study:analytics_within_band")).state
-        == "unknown"
-    )
+    assert history.data["analysis"]["zone_stats"]["study"]["coverage"] < 80
+    assert history.report()["analysis"]["zone_stats"]["study"]["within_band"] is None
     await hass.services.async_call(
         DOMAIN,
         "record_adjustment",
@@ -248,6 +246,28 @@ async def test_enabled_analytics_report_journal_coverage_and_unload(hass, config
         await hass.services.async_call(
             DOMAIN, "get_report", {}, blocking=True, return_response=True
         )
+
+
+async def test_the_retired_room_sensors_leave_the_registry_and_nothing_else_does(
+    hass, config, sources
+):
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.home_heating_optimisation.analytics.sensor import RETIRED_ROOM_KEYS
+
+    config["analytics_enabled"] = True
+    entry = await setup(hass, config)
+    registry = er.async_get(hass)
+    kept = {e.unique_id for e in er.async_entries_for_config_entry(registry, entry.entry_id)}
+    assert f"{entry.entry_id}:system:analytics_status" in kept
+    assert not any(":analytics_" in u and ":room:" in u for u in kept)
+    for key in (*RETIRED_ROOM_KEYS, "someone_elses"):
+        unique_id = f"{entry.entry_id}:room:study:analytics_{key}"
+        registry.async_get_or_create("sensor", DOMAIN, unique_id, config_entry=entry)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    left = {e.unique_id for e in er.async_entries_for_config_entry(registry, entry.entry_id)}
+    assert left == kept | {f"{entry.entry_id}:room:study:analytics_someone_elses"}
 
 
 async def test_backfill_does_not_block_observer_and_is_cancelled_on_unload(hass, config, sources):
