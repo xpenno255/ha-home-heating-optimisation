@@ -1,5 +1,6 @@
 """State machine tests for core.policy (design note §7, §8)."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from custom_components.home_heating_optimisation.control.comfort.core.policy import (
@@ -594,6 +595,62 @@ def test_preheat_release_before_upward_switchpoint():
     )
     d2 = decide(inputs(memory=d.memory, zone=z_released))
     assert d2.state is State.PREHEAT and d2.action is Action.NONE
+
+
+def _rise_ahead(current, minutes=40):
+    return ZoneState(
+        current,
+        18.0,
+        next_switchpoint_at=T0 + timedelta(minutes=minutes),
+        next_switchpoint_setpoint=18.5,
+    )
+
+
+def test_a_room_still_short_is_not_handed_back_before_the_next_rise():
+    # Bedroom 2, 22 Dec: 0.6 K short at 07:02 with 18.5 due at 08:00, released until 07:10.
+    d = decide(inputs(memory=held(19.5), zone=_rise_ahead(19.5), short_of_goal_k=0.6))
+    assert d.state is State.ACTIVE and d.action is Action.NONE
+    assert d.memory.last_written_setpoint == 19.5
+    # Kept up to its goal, not dropped again just inside the comfort tolerance.
+    d = decide(inputs(memory=held(19.5), zone=_rise_ahead(19.5), short_of_goal_k=0.2))
+    assert d.state is State.ACTIVE
+    for short in (0.1, 0.0, -0.4):
+        d = decide(inputs(memory=held(19.5), zone=_rise_ahead(19.5), short_of_goal_k=short))
+        assert d.state is State.PREHEAT and d.action is Action.RELEASE
+
+
+def test_a_room_handed_back_is_taken_up_again_only_when_clearly_short():
+    released = OverrideMemory()
+    for short in (0.0, 0.1, 0.2, 0.29):
+        d = decide(inputs(memory=released, zone=_rise_ahead(18.0), short_of_goal_k=short))
+        assert d.state is State.PREHEAT and d.action is Action.NONE
+    d = decide(inputs(memory=released, zone=_rise_ahead(18.0), short_of_goal_k=0.3))
+    assert d.state is State.ACTIVE and d.action is Action.WRITE and d.setpoint == 19.5
+
+
+def test_without_a_planned_warmup_a_short_room_is_left_to_evohome():
+    d = decide(inputs(memory=held(19.5), zone=_rise_ahead(19.5), short_of_goal_k=None))
+    assert d.state is State.PREHEAT and d.action is Action.RELEASE
+
+
+def test_a_short_room_before_a_rise_still_yields_to_windows_hands_and_a_due_preheat():
+    short = {"zone": _rise_ahead(19.5), "short_of_goal_k": 0.6}
+    d = decide(inputs(memory=held(19.5), preheat_setpoint=20.0, **short))
+    assert d.state is State.PREHEAT and d.setpoint == 20.0
+    d = decide(inputs(memory=held(19.5), holiday_mode=True, **short))
+    assert d.state is State.OFF and d.action is Action.RELEASE
+    opened = replace(held(19.5), window_open_since=T0 - timedelta(minutes=10))
+    d = decide(inputs(memory=opened, any_window_open=True, **short))
+    assert d.state is State.WINDOW_OPEN and d.setpoint == 10.0
+    d = decide(inputs(memory=held(19.5), **{**short, "zone": _rise_ahead(22.0)}))
+    assert d.state is State.MANUAL and d.action is Action.NONE
+
+
+def test_a_short_room_before_a_rise_is_previewed_in_shadow():
+    d = decide(inputs(shadow_mode=True, zone=_rise_ahead(18.0), short_of_goal_k=0.6))
+    assert d.state is State.SHADOW and d.would_write == 19.5
+    d = decide(inputs(shadow_mode=True, zone=_rise_ahead(18.0), short_of_goal_k=0.0))
+    assert d.state is State.SHADOW and d.would_write is None
 
 
 def test_no_preheat_for_downward_or_distant_switchpoint():

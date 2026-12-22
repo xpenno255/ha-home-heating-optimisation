@@ -1730,19 +1730,24 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         return self._overdrive.value
 
     def _preheat_now(self, now, zone, goal):
-        """``(mode, True)`` when the planner says this room should be warming right now."""
+        """``(mode, due, planned)``: the planner's say on the switchpoint ahead.
+
+        ``due``: this room should be warming right now. ``planned``: HHO starts this warm-up
+        itself, now or later. ``mode`` is ``off`` unless it is due.
+        """
         if zone.next_switchpoint_at is None or zone.next_switchpoint_at <= now:
-            return "off", False
+            return "off", False, False
         try:
             mode, plan = self._preheat_hint(now, zone, goal)
         except Exception:  # noqa: BLE001 - the planner must never break the room cycle
             _LOGGER.debug("OT %s: pre-heat hint failed", self.room_name, exc_info=True)
-            return "off", False
-        if goal is None or mode not in ("shadow", "active") or plan is None or not plan.started:
-            return "off", False
+            return "off", False, False
+        if goal is None or mode not in ("shadow", "active") or plan is None:
+            return "off", False, False
         if abs((plan.switch_at - zone.next_switchpoint_at).total_seconds()) > 600:
-            return "off", False  # a plan for some other switchpoint
-        return mode, True
+            return "off", False, False  # a plan for some other switchpoint
+        planned = mode == "active"
+        return (mode, True, planned) if plan.started else ("off", False, planned)
 
     def _end_window_setback(self, decision: Decision, inputs: PolicyInputs) -> Decision:
         """Hand the room back when its next target cannot be sent after a window setback.
@@ -2479,9 +2484,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
 
         # --- policy -----------------------------------------------------------
         window_ids = geometry.window_contacts if geometry else []
-        preheat_mode, preheat_now = self._preheat_now(now, zone, preheat_goal)
+        preheat_mode, preheat_now, preheat_planned = self._preheat_now(now, zone, preheat_goal)
         if passive:
-            preheat_mode, preheat_now = "off", False
+            preheat_mode, preheat_now, preheat_planned = "off", False, False
         preheating = preheat_now and preheat_mode == "active"
         preferred = self._config.get("air_temp_sensor") or (
             geometry.preferred_air_temperature_entity if geometry else None
@@ -2548,6 +2553,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 and d.air_setpoint is not None
                 and d.air_temp <= d.air_setpoint + 1e-6
             ),
+            short_of_goal_k=round(d.air_setpoint - d.air_temp, 3)
+            if preheat_planned and d.air_temp is not None and d.air_setpoint is not None
+            else None,
             params=params,
         )
         restored = self._restore_complete and hub_data is not None and hub_data.restore_complete

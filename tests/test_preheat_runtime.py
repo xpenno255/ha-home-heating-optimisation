@@ -360,6 +360,47 @@ async def test_a_room_behind_its_plan_gets_the_preheat_push(hass, controlled, fr
     heating.analytics = None
 
 
+async def before_a_small_rise(hass, controlled, freezer, mode):  # noqa: F811
+    """In the hour before a rise from 18.0 to 18.5, the planned start still to come."""
+    heating, controls, calls = await ready(hass, controlled, freezer, mode)
+    room = controls.rooms["study"]
+    freezer.move_to(SWITCH - timedelta(minutes=70))
+    climate(hass, 17.4, 18.0)
+    cloud(hass, 18.0, 18.5, SWITCH)
+    await refresh(hass, controls)
+    await heating.optimum.step()
+    climate(hass, 17.4, writes(calls)[-1])
+    freezer.move_to(SWITCH - timedelta(minutes=58))
+    calls.clear()
+    return heating, controls, room, calls
+
+
+async def test_a_short_room_is_heated_until_its_next_preheat_starts(hass, controlled, freezer):  # noqa: F811
+    heating, controls, room, calls = await before_a_small_rise(hass, controlled, freezer, "active")
+    plan = heating.optimum.plans["study"]
+    # As this morning: the rise is within the hour, its start a few minutes away.
+    heating.optimum.plans["study"] = replace(plan, start_at=SWITCH - timedelta(minutes=50))
+    await refresh(hass, controls)
+    assert not heating.optimum.plans["study"].started
+    assert room.data.air_setpoint - room.data.air_temp > 0.3
+    assert room.data.state == "active" and room.data.action != "release"
+    assert all(kind != "ramses" or d["mode"] != "follow_schedule" for kind, d in calls)
+    freezer.move_to(SWITCH - timedelta(minutes=49))
+    await refresh(hass, controls)
+    assert room.data.state == "preheat" and room.data.preheating
+    assert all(kind != "ramses" or d["mode"] != "follow_schedule" for kind, d in calls)
+    heating.analytics = None
+
+
+async def test_a_short_room_is_handed_back_when_evohome_starts_it(hass, controlled, freezer):  # noqa: F811
+    # Pre-heat in shadow writes nothing at its start, so only Evohome can begin early.
+    heating, controls, room, _ = await before_a_small_rise(hass, controlled, freezer, "shadow")
+    await refresh(hass, controls)
+    assert room.data.air_setpoint - room.data.air_temp > 0.3
+    assert room.data.state == "preheat" and room.data.action == "release"
+    heating.analytics = None
+
+
 # -- learning from arrivals: real reports only, once, and not across a restart -------------
 
 
