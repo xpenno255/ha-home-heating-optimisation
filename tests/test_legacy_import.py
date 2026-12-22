@@ -10,7 +10,6 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
-from custom_components.home_heating_optimisation.advisor.evidence import build_evidence, encode
 from custom_components.home_heating_optimisation.analytics import legacy_import
 from custom_components.home_heating_optimisation.analytics.coordinator import calculate
 from custom_components.home_heating_optimisation.analytics.store import HistoryStore
@@ -255,9 +254,7 @@ async def test_import_keeps_original_timestamps_and_analysis_unchanged(
     assert history.quality()["imported_observation_count"] == 6
 
 
-async def test_imported_notes_stay_out_of_diagnostics_evidence_and_states(
-    hass, config, sources, tmp_path
-):
+async def test_imported_notes_stay_out_of_diagnostics_and_states(hass, config, sources, tmp_path):
     write_legacy(tmp_path)
     entry = await start(hass, config, tmp_path)
     await do_import(hass)
@@ -267,9 +264,6 @@ async def test_imported_notes_stay_out_of_diagnostics_evidence_and_states(
     assert diagnostics["analytics"]["imported_era_count"] == 1
     report = heating.analytics.report()
     assert any(n["note"] == NOTE for n in report["adjustments"])
-    evidence = build_evidence(report, heating.house_report(), {}, "weekly_review")
-    assert NOTE not in encode(evidence)
-    assert "journal_note_text" in evidence["omitted"]
     assert NOTE not in str(hass.states.async_all())
 
 

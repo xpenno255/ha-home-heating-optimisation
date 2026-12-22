@@ -2,6 +2,13 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.42.0 - the AI advisor is gone
+
+The AI advisor is gone: its reports, questions, recommendations, notifications, nine actions, three sensors and options page. Heating control is unchanged.
+
+- Nothing needs doing when you upgrade. Saved reports stay on disk, and old advisor entries in the journal can still be read.
+- Automations or dashboards that use the advisor's actions or sensors need those parts removed.
+
 ## 0.41.0 - safer when something fails, warm-ups learnt from the right target, far less writing to disk
 
 This release follows an independent review of the whole integration. There are no new settings to fill in, and settings, learnt values and history carry over.

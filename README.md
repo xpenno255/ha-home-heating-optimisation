@@ -41,7 +41,6 @@ Under **Settings → Devices & services → Home Heating Optimisation → Config
 | --- | --- |
 | Room, system and survey mappings | Rooms and sensors to observe, the [house survey](docs/house-survey.md), [historical analytics](docs/historical-analytics.md) and the [journal](docs/intervention-journal.md) |
 | Comfort and boiler control | The sensors, actuators and limits used for [control](docs/control-configuration.md). Can only be changed while everything is in shadow |
-| Heating Advisor | Optional [AI reviews](docs/heating-advisor.md) of the recorded evidence. Advice only: it cannot change a setting |
 | Gateway monitoring | Tells you when a [RAMSES gateway](docs/radio-schedule-recovery.md#gateway-monitoring) goes offline |
 | Room sensor watch | Falls back to the thermostat when a [room sensor](docs/room-control.md#room-sensor-watch) goes silent, and tells you |
 | Metered energy evidence | [Gas, electricity or heat meters](docs/energy-evidence.md), kept with weather and hot water context |
@@ -70,7 +69,7 @@ While the Evohome controller itself is set to **Away** or **Off**, all of it sta
 | Boiler | Mode select; mode sensor with the decision and its reason; flow setpoint, hot water and cycling status; numbers for the design point, return ceiling and DHW delta; switches; a DHW reset button; [estimated efficiency](docs/boiler-efficiency.md), burner starts and burn length |
 | Hot water | Target schedule and cutoff status, visitor mode switch and end time |
 | Warm-up | Pre-heat, optimum start, and per-room start and stop predictions |
-| Evidence | Heating history status, daily comfort comparison, daily scorecard, energy per meter, journal, gateway, house model and advisor status |
+| Evidence | Heating history status, daily comfort comparison, daily scorecard, energy per meter, journal, gateway and house model status |
 | Card | `sensor.home_heating_optimisation_rooms_overview` |
 
 Bad or missing inputs show as unknown, with the cause in the `quality` attribute. See
@@ -111,8 +110,6 @@ an administrator, or by an automation or script that runs without a user.
 | `get_control_report` | Everything the controllers currently know and why a room is blocked |
 | `get_house_model`, `reload_house_model` (**admin**) | The [house survey](docs/house-survey.md); read its files again |
 | `set_preheat_lead` (**admin**) | Set the learnt lead of one room's warm-up for one time of day |
-| `run_review`, `get_advisor_reports`, `get_advisor_report_summary`, `ask_advisor_followup`, `get_advisor_followup` | [Advisor](docs/heating-advisor.md) reviews and questions |
-| `get_recommendations`, `decide_recommendation`, `mark_recommendation_applied`, `evaluate_recommendation` | Keep track of [advice and what came of it](docs/heating-advisor.md#recommendation-decisions-and-outcomes) |
 | `preview_control_import`, `import_controls`\*, `handover_controls`\*, `rollback_controls`\* | [Take over from the old controllers](docs/control-and-handover.md), or give control back |
 | `preview_identity_migration`, `migrate_identities`\*, `rollback_identity_migration`\* | [Move old entity IDs](docs/control-and-handover.md#identity-migration) and their history |
 | `preview_history_import`, `import_history`\*, `retire_legacy_store`\* | [Import Radiator Analytics history](docs/historical-analytics.md#importing-radiator-analytics-history) |

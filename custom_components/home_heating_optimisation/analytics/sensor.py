@@ -8,8 +8,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from ..const import DOMAIN, NAME, VERSION
 
-# Up to 0.40 each room also had these as sensors. ``get_report`` and the advisor still carry
-# every figure; only the entities are gone, by exactly these IDs.
+# Up to 0.40 each room also had these as sensors. ``get_report`` still carries every
+# figure; only the entities are gone, by exactly these IDs.
 RETIRED_ROOM_KEYS = (
     "coverage",
     "demand_coverage",

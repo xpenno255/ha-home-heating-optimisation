@@ -39,7 +39,7 @@ the `entity_registry_updated` event and carries an exact rename through the
 configured source fields in each HHO entry.
 
 Every options section that holds entity IDs is covered: the observation mappings, the house,
-boiler and room controls, MQTT telemetry bindings, advisor profiles, gateways, energy meters,
+boiler and room controls, MQTT telemetry bindings, gateways, energy meters,
 the scorecard's globe, the away setback's people and zones, both hot water sections, the
 boiler aids and the pre-heat predictor. A renamed energy meter keeps its stored readings.
 A test fails when a new option holds an entity that is not covered.

@@ -20,7 +20,6 @@ from typing import Any, Mapping
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
-from .advisor.evidence import TASKS
 from .analytics.observations import ROOM_INTENT
 from .const import DOMAIN, SYSTEM_SOURCES
 from .control.away import SECTION as AWAY_SECTION
@@ -97,7 +96,6 @@ BOILER_FIELDS = (
 # states that the section holds none; tests/test_source_identity.py compares this table
 # with the options forms, so a new section or entity field cannot be forgotten.
 SECTION_FIELDS = {
-    "advisor": (*TASKS, "followup"),
     "gateways": ("gateway_entities",),
     "scorecard": ("globe_entity",),
     # The meters are a list of their own; see update_source_references.

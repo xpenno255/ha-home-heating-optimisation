@@ -1,4 +1,4 @@
-"""Consolidated comfort and boiler control, observations and optional advice."""
+"""Consolidated comfort and boiler control, and observations."""
 
 import logging
 
@@ -8,7 +8,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .advisor.coordinator import Advisor
 from .analytics.coordinator import AnalyticsCoordinator
 from .card import async_register_card
 from .const import DOMAIN
@@ -39,6 +38,8 @@ PLATFORMS = [
     Platform.DATETIME,
     Platform.BUTTON,
 ]
+# Sensors of the trials (last in v0.40.1) and of the advisor (last in v0.41.0).
+RETIRED_SYSTEM_KEYS = ("trials", "advisor", "advisor_latest_report", "recommendations")
 type HeatingEntry = ConfigEntry[HeatingCoordinator]
 
 
@@ -85,8 +86,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     coordinator.optimum = Optimum(hass, entry, coordinator)
     entry.async_on_unload(coordinator.optimum.close)
     await coordinator.optimum.initialise()
-    coordinator.advisor = Advisor(hass, entry, coordinator)
-    await coordinator.advisor.initialise()
     coordinator.gateways = GatewayMonitor(hass, entry, coordinator)
     entry.async_on_unload(coordinator.gateways.stop)
     coordinator.sensor_watch = SensorWatch(hass, entry, coordinator)
@@ -112,6 +111,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     valid_rooms = {room["id"] for room in coordinator.config["rooms"]}
     prefix = f"{entry.entry_id}:room:"
     energy_prefix = f"{entry.entry_id}:system:energy_"
+    retired = {f"{entry.entry_id}:system:{key}" for key in RETIRED_SYSTEM_KEYS}
     energy_keys = set()
     if coordinator.energy:
         energy_keys = {"energy_status"} | {
@@ -122,8 +122,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
             room_id = entity.unique_id[len(prefix) :].split(":", 1)[0]
             if room_id not in valid_rooms:
                 registry.async_remove(entity.entity_id)
-        elif entity.unique_id == f"{entry.entry_id}:system:trials":
-            registry.async_remove(entity.entity_id)  # removed with the trials in v0.41.0
+        elif entity.unique_id in retired:
+            registry.async_remove(entity.entity_id)
         elif entity.unique_id.startswith(energy_prefix):
             # Meters are explicit configuration; removed meters leave no orphan entity.
             if entity.unique_id[len(energy_prefix) - len("energy_") :] not in energy_keys:
@@ -135,7 +135,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
     coordinator.dhw.start()
     coordinator.dhw_cutoff.start()
     coordinator.optimum.start()
-    coordinator.advisor.start()
     if coordinator.analytics:
         coordinator.analytics.start()
     coordinator.gateways.start()
@@ -160,8 +159,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
         await entry.runtime_data.dhw.stop()
     await entry.runtime_data.controls.stop()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded and entry.runtime_data.advisor:
-        await entry.runtime_data.advisor.stop()
     if unloaded and entry.runtime_data.analytics:
         await entry.runtime_data.analytics.stop()
     if unloaded and entry.runtime_data.energy:

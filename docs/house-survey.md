@@ -2,8 +2,7 @@
 
 The house model adds surveyed building context to measured heating observations.
 It is not a floor-plan renderer or a heat-loss solver, and does not change comfort
-or boiler policy. The optional [Heating Advisor](heating-advisor.md) can use
-it as context.
+or boiler policy.
 
 ## Configure
 

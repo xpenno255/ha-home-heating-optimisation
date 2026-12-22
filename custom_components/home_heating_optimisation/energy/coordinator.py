@@ -167,7 +167,7 @@ class EnergyStore:
 
 
 class EnergyEvidence(DataUpdateCoordinator):
-    """Aligned five-minute buckets; read-only access for reports and the advisor."""
+    """Aligned five-minute buckets; read-only access for reports."""
 
     def __init__(self, hass, entry, heating):
         super().__init__(hass, LOGGER, name=f"{DOMAIN} energy", config_entry=entry)
@@ -372,13 +372,6 @@ class EnergyEvidence(DataUpdateCoordinator):
         current = today[-1]
         local_today = dt_util.now().date().isoformat()
         return current["kwh"].get(slug) if current["date"] == local_today else None
-
-    def comparability(self, since):
-        """Period from *since* to now against the equal-length period before it."""
-        a, b, length = since_periods(
-            self.days(), since, dt_util.utcnow(), self.hass.config.time_zone
-        )
-        return comparability(a, b, self.slugs, expected_days=length)
 
     def report(self, days=7):
         """Calendar window of *days* ending today against the equal-length window before.

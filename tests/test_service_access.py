@@ -29,9 +29,8 @@ ADMIN = {
     "set_preheat_lead": {"room_id": "study", "time": "16:00:00", "minutes": 12},
     "reload_house_model": {},
     "get_journal": {"include_private": True},
-    "get_recommendations": {"include_private": True},
 }
-OPEN = ("get_control_report", "get_journal", "get_recommendations", "get_scorecard")
+OPEN = ("get_control_report", "get_journal", "get_scorecard")
 
 
 async def call(hass, name, data, user=None):

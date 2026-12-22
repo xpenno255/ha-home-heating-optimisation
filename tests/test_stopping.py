@@ -20,7 +20,7 @@ async def test_stopping_and_then_unloading_logs_no_error(hass, controlled, sourc
     ):
         entry, controls, _ = await start(hass, config)
     data = entry.runtime_data
-    parts = (data.analytics, data.energy, data.advisor, data.journal)
+    parts = (data.analytics, data.energy, data.journal)
     assert not any(part.closed for part in parts)
     with patch.object(controls.hub, "async_save", wraps=controls.hub.async_save) as saved:
         hass.set_state(CoreState.stopping)
