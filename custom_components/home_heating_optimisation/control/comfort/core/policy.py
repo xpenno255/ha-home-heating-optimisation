@@ -31,6 +31,12 @@ class Action(str, Enum):
     RELEASE = "release"  # return the zone to its schedule (follow_schedule)
 
 
+# A room this far under its present goal is not handed back ahead of the next rise, and one
+# still held is kept until it is within SHORT_DONE_K. The gap between the two keeps a
+# reading that flickers by a step from sending and releasing in turn.
+SHORT_K = 0.3
+SHORT_DONE_K = 0.1
+
 # Most recent writes remembered for recognising late echoes (busy rooms write ~8/h).
 RECENT_WRITES_KEPT = 16
 
@@ -121,6 +127,10 @@ class PolicyInputs:
     # zone target is then never held back by the write step: holding it leaves Evohome
     # aiming low, so the room has to sag further before the push arrives.
     room_wants_heat: bool = False
+    # How far the room is under the air temperature it is being driven to now, given only when
+    # HHO has a warm-up planned for the switchpoint ahead. None: hand the room back for
+    # Evohome's optimum start, which cannot act while an override stands.
+    short_of_goal_k: float | None = None
     # A setpoint of ours the zone may be holding although we cannot tell: its command ended
     # in a timeout, or was never seen to arrive. It is ours, not a hand's, and whatever is
     # wanted now is sent again rather than assumed to be in force.
@@ -155,6 +165,19 @@ def _override_expiring(m: OverrideMemory, now: datetime, p: PolicyParams) -> boo
         return True
     remaining = timedelta(minutes=p.override_minutes) - (now - m.last_written_at)
     return remaining <= timedelta(minutes=p.refresh_before_expiry_minutes)
+
+
+def _still_short(m: OverrideMemory, inp: PolicyInputs) -> bool:
+    """Whether the room has yet to reach its present goal and HHO starts its next warm-up.
+
+    Handing it back would leave it cooling on the bare schedule until that start (Bedroom 2,
+    22 Dec: 0.6 K short at 07:02, released for the 08:00 rise, taken up again at 07:10).
+    """
+    if inp.short_of_goal_k is None:
+        return False
+    if _holding_override(m, inp.now, inp.params):
+        return inp.short_of_goal_k > SHORT_DONE_K + 1e-6
+    return inp.short_of_goal_k >= SHORT_K - 1e-6
 
 
 def _at_unconfirmed(inp: PolicyInputs) -> bool:
@@ -538,6 +561,7 @@ def decide(inp: PolicyInputs) -> Decision:
         return _release_or_none(State.NO_DATA, "no computed setpoint", inp, m)
 
     # 6. Phase-1 pre-heat: release ahead of an upward switchpoint so evohome's optimum start can act.
+    # Not a room that is still short of its present goal when HHO will start it itself.
     z = inp.zone
     if (
         z.next_switchpoint_at is not None
@@ -547,6 +571,7 @@ def decide(inp: PolicyInputs) -> Decision:
         and timedelta(0)
         <= z.next_switchpoint_at - inp.now
         <= timedelta(minutes=p.preheat_release_minutes)
+        and not _still_short(m, inp)
     ):
         if inp.shadow_mode:
             return Decision(

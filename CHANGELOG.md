@@ -2,6 +2,11 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.42.1 - no gap in heating between two rises close together
+
+- In the hour before a scheduled rise, a room was handed back to its schedule even when it was still too cold. It now keeps being heated until it is within 0.1 °C of its target, or until its next warm-up starts. A room already handed back is picked up again only when it is at least 0.3 °C short.
+- This applies only where HHO runs the warm-ups. Changes made by hand, open windows, holiday mode and Evohome being away or off still come first.
+
 ## 0.42.0 - the AI advisor is gone
 
 The AI advisor is gone: its reports, questions, recommendations, notifications, nine actions, three sensors and options page. Heating control is unchanged.
