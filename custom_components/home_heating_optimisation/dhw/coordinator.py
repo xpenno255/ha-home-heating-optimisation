@@ -93,6 +93,7 @@ class DhwSchedule:
         # Monotonic time of the last request of any kind, and of the last restore request.
         self._written = None
         self._restore_sent = None
+        self._charge_saved = None  # the session whose charge is on disk
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -435,6 +436,9 @@ class DhwSchedule:
         txn = self._transaction("elevation", entity, now, day, end, params, params, raised)
         # Durable intent before any command: the date is consumed even if the write fails.
         previous = dict(self.store.data)
+        if start.date() < day:
+            # Raised the evening before: a restart in the night must not cost the session.
+            txn["consumed_before"] = previous["consumed"]
         self.store.data["consumed"] = day.isoformat()
         self.store.data["transaction"] = txn
         if not await self.store.save(verify=True):
@@ -442,7 +446,7 @@ class DhwSchedule:
             self._record(txn, "storage_failed")
             self._weekly(day.isoformat(), "storage_failed")
             return
-        self.evidence = Evidence()
+        self.evidence = Evidence(early=start.date() < day)
         self._observe()
         result = await self._write(txn, raised, [params], restore=False)
         if result == "conflict":
@@ -599,7 +603,10 @@ class DhwSchedule:
             temperature,
             read_allowed(self._state(self._entity(txn))),
             txn["raised"]["setpoint"],
+            read_mode(self._state(self._entity(txn))) == "follow_schedule",
         )
+        if self.evidence.begun:
+            txn["charged"] = True  # saved with the next step
 
     async def _progress(self, txn, now):
         if txn["kind"] == "elevation" and txn["phase"] == "raised":
@@ -618,6 +625,9 @@ class DhwSchedule:
                 await self._begin_restore(txn, "interrupted")
                 return
             self._observe()
+            if txn.get("charged") and self._charge_saved != txn["id"]:
+                if await self.store.save():
+                    self._charge_saved = txn["id"]
             params = read_params(self._state(self._entity(txn)))
             if self._settled() and params is not None and not self._candidate(txn, params):
                 await self._end(txn, "external_change", pause=True)
@@ -774,7 +784,17 @@ class DhwSchedule:
             if data["paused"] == txn["revision"]:
                 data["paused"] = data["paused_day"] = None
         self._record(txn, outcome)
-        if txn["kind"] == "elevation":
+        if (
+            txn["kind"] == "elevation"
+            and txn.get("outcome") == "interrupted"
+            and outcome == "interrupted"
+            and not txn.get("charged")
+            and "consumed_before" in txn
+        ):
+            # Interrupted before the hot water came on: the session may open again, and is
+            # recorded as missed if it no longer can.
+            data["consumed"] = txn["consumed_before"]
+        elif txn["kind"] == "elevation":
             # How the session itself ended, whatever happened while restoring after it.
             if ended := txn.get("outcome"):
                 skipped = txn["skipped"] if "skipped" in txn else self._deliberate(dt_util.utcnow())
@@ -836,7 +856,13 @@ class DhwSchedule:
     @property
     def uncertain(self):
         """A requested target change is not yet confirmed by an observed reply."""
-        return self.store.data["transaction"] is not None
+        txn = self.store.data["transaction"]
+        if txn is None:
+            return False
+        if txn["phase"] != "raised" or not txn.get("observed"):
+            return True
+        # Raised, and seen to be: known for as long as the controller shows it.
+        return not params_equal(read_params(self._state(self._entity(txn))), txn["raised"])
 
     @property
     def status(self):

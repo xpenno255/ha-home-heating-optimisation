@@ -110,6 +110,10 @@ def _iso(value):
     return value.isoformat() if value is not None else None
 
 
+# A scheduled charge that has not begun by then is not coming: the cylinder is hot.
+CHARGE_STARTS_WITHIN = timedelta(minutes=10)
+
+
 class Optimum:
     def __init__(self, hass, entry, heating):
         self.hass, self.entry, self.heating = hass, entry, heating
@@ -136,6 +140,7 @@ class Optimum:
         self.earlier = {}
         self.dhw_charges = []  # minutes of recent DHW charges, oldest first
         self._dhw_since = None
+        self._charge_due = None  # when the next one is, for the minutes until it begins
         self._dirty = False
         self.listeners = []
         self.closed = False
@@ -588,10 +593,18 @@ class Optimum:
         return changed
 
     def _passive(self):
-        """Why the integration is stood down (the Evohome controller is away or off), or None."""
+        """Why no pre-heat may run or teach anything now, or None.
+
+        The Evohome controller is away or off, or gentle heating is warming the rooms itself.
+        """
         controls = getattr(self.heating, "controls", None)
         try:
-            return controls.passive_reason() if controls is not None else None
+            if controls is None:
+                return None
+            reason = controls.passive_reason()
+            if reason is None and controls.gentle.steering:
+                reason = "gentle heating is running the house"
+            return reason
         except Exception:  # noqa: BLE001 - the controller check must never break the planner
             return None
 
@@ -818,6 +831,26 @@ class Optimum:
         controls = self.heating.controls
         boiler = controls.boiler if controls else None
         return bool(boiler is not None and boiler.data is not None and boiler.data.dhw_active)
+
+    def outdoor_now(self):
+        """The outdoor temperature the rooms are being heated for, or None."""
+        return self._outdoor_now(self.heating.controls) if self.heating.controls else None
+
+    def next_charge(self, now):
+        """(from, to) of the hot water charge under way, or else of the next one; or None."""
+        if self._dhw_blocking():
+            begins, self._charge_due = self._dhw_since or now, None
+        else:
+            begins, due = self._dhw_on(), self._charge_due
+            if begins and now >= begins + CHARGE_STARTS_WITHIN:
+                begins = None  # an old schedule: it never came, or is over
+            if due and due <= now < due + CHARGE_STARTS_WITHIN:
+                begins = due  # the schedule has moved on, and the boiler has yet to follow
+            else:
+                self._charge_due = begins
+        if begins is None:
+            return None
+        return begins, max(now, begins + timedelta(minutes=charge_length(self.dhw_charges)))
 
     def _dhw_on(self):
         entity = (self.heating.config.get("dhw_cutoff") or {}).get("cloud_entity")

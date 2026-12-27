@@ -91,7 +91,8 @@
           "warmup_boost": "Warm-up flow boost",
           "preheat": "Planned morning pre-heat",
           "away": "Away setback",
-          "dhw_boiler": "Boiler during hot water charges"
+          "dhw_boiler": "Boiler during hot water charges",
+          "gentle": "Gentle heating"
         }
       },
       "room": {
@@ -337,7 +338,8 @@
           "enabled": "Turning this on, or changing the normal target, sets the normal target once. Other saves and restarts never reapply it. If someone else changes the target, it is left alone and that session is skipped; the next one runs if the target is back at the normal value.",
           "demand_entity": "Used as charging evidence. The water heater's on state only means heating is allowed, so it is not used for this.",
           "high_target": "Raised at the window start. It returns to normal once the first charge has reached this temperature and demand has been off for 10 minutes, or when Evohome turns DHW off, or at the window end.",
-          "window_end": "A restart or settings change during a session returns the target to normal and does not resume the session."
+          "window_start": "A start later than the end means the evening before the selected day. The cylinder sensor asks for the target only every 4 hours, and reports often only near the target it was told, so start at least 4 hours before the hot water comes on.",
+          "window_end": "A restart or settings change during a session returns the target to normal. The session is not resumed, except one that began the evening before and has not heated the cylinder yet."
         }
       },
       "dhw_cutoff": {
@@ -455,6 +457,35 @@
           "deep_k": "Deeper setback (\u00b0C)",
           "resume_minutes": "Minutes after someone leaves work before the setback returns"
         }
+      },
+      "gentle": {
+        "title": "Gentle heating",
+        "description": "Long burns at the boiler's lowest power, and pauses in which the pump keeps warm water moving, so the radiators stay evenly warm instead of swinging between hot and cold. Once it is on, Gentle heating mode chooses between Shadow (it only shows what it would do) and Active (it runs the boiler and the rooms). Normal control still heats the cylinder and holds the night temperatures, and takes over by itself if anything is wrong.",
+        "data": {
+          "mode": "Gentle heating",
+          "pump_entity": "Boiler pump running",
+          "supply_entity": "Flow temperature on the pipe (empty: the boiler's own)",
+          "cap_entity": "Boiler power limit (needed for active)",
+          "stored_cap_entity": "The boiler's stored power limit (empty: never changed)",
+          "main_rooms": "Main rooms: they decide how warm the water is",
+          "comfort_rooms": "Comfort rooms: topped up like main rooms, but never make the water hotter",
+          "close_at_level_rooms": "Rooms that overshoot (closed as soon as they are warm)",
+          "starts_alone_rooms": "Rooms that cool fast (any shortfall may start a burn)",
+          "circulation_room": "Room left open longest to keep the water moving",
+          "night_from": "Night starts (normal control, until rooms must warm up)",
+          "night_to": "Night ends",
+          "power_min": "Boiler power for gentle burns (%)",
+          "cold_power": "Highest power, for a warm-up from cold (%)",
+          "warm_finish": "Water to ease the radiators down to before a warm-up ends, mean of flow and return (\u00b0C)",
+          "warm_finish_minutes": "Minutes before the rooms are due that they are down to it",
+          "normal_power": "Power limit to put back for normal control (%)",
+          "aim_start": "Water temperature to begin with, mean of flow and return (\u00b0C)",
+          "start_kw": "Radiator size that makes a burn worth starting (kW)",
+          "water_power": "Highest power for hot water (%): above the normal limit it also uses the flow below",
+          "water_flow": "Flow temperature for hot water at more power (\u00b0C)",
+          "water_return": "Return temperature to ease the power off at (\u00b0C)",
+          "water_finish": "The same for the end of a run, once the power has eased off (\u00b0C)"
+        }
       }
     },
     "error": {
@@ -480,7 +511,7 @@
       "invalid_globe": "Choose a temperature sensor that currently has a state and is not one of this integration's own, and the control room it stands in.",
       "duplicate_energy_meter": "Each meter sensor can only be selected once.",
       "dhw_invalid_targets": "Targets must be between 35 and 85 \u00b0C in 0.5 \u00b0C steps, and the higher target must be above the normal target.",
-      "dhw_invalid_window": "The window must start before it ends, within one day.",
+      "dhw_invalid_window": "The window must not start and end at the same time, and one that starts the evening before can be at most 12 hours long.",
       "dhw_missing_entity": "Select the water heater, demand and cylinder temperature entities to enable the schedule.",
       "dhw_params_unavailable": "The water heater does not report its setpoint, overrun and differential. Check RAMSES before enabling.",
       "dhw_cutoff_invalid_margin": "Enter a margin between 0.5 and 10 \u00b0C.",
@@ -491,7 +522,11 @@
       "preheat_needs_optimum": "Enable the optimum start predictor before using active pre-heat.",
       "warmup_boost_invalid": "Check the values: the full share must be above the start share, and each must be in range.",
       "away_invalid": "Check the values: each must be in range, the deeper setback must not be smaller than the first and must start later, and only people and zones can be chosen.",
-      "away_needs_people": "Choose at least one person before enabling the away setback."
+      "away_needs_people": "Choose at least one person before enabling the away setback.",
+      "gentle_invalid": "Check the values: times as HH:MM, each number in range, and the highest power not below the gentle one.",
+      "gentle_rooms_overlap": "A room can be only one of main, comfort or circulation room.",
+      "gentle_needs_main_room": "Choose at least one main room.",
+      "gentle_same_limit": "The stored power limit must be another entity than the power limit."
     },
     "abort": {
       "control_active": "Return every consolidated controller to shadow before editing configuration.",
@@ -828,6 +863,14 @@
       "title": "Hot-water charge needs review",
       "description": "The boiler controller reported: {reason}. Check the cylinder and heating system."
     },
+    "gentle_heating_stopped": {
+      "title": "Gentle heating stopped itself",
+      "description": "Reason: {reason}. Normal control has taken over and the house is still being heated. The journal entry of kind gentle has the readings. Set Gentle heating mode to Active to try it again."
+    },
+    "gentle_stored_limit": {
+      "title": "The boiler's power limit was not put back",
+      "description": "{entity} was raised to {to} % for hot water and could not be put back to {back} %. Heating goes on, and it is tried again every ten minutes. Check the boiler's connection, or set it to {back} yourself."
+    },
     "gateway_unresponsive": {
       "title": "Heating gateway not responding",
       "description": "{entity} has not reported online since {since} ({minutes} minutes). Room and boiler control continue and radio schedules use the cached copy. This is the online entity's state only; it does not show that a radio command failed. Check the gateway's power, USB or network link and the ramses_cc diagnostics."
@@ -896,6 +939,12 @@
         "off": "Off",
         "shadow": "Shadow (calculate and record only)",
         "active": "Active (apply to the flow target)"
+      }
+    },
+    "gentle_mode": {
+      "options": {
+        "off": "Off",
+        "on": "On (shadow or active: see Gentle heating mode)"
       }
     }
   }

@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import patch
 
+import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
@@ -477,3 +478,25 @@ async def test_a_failing_command_backs_off(hass, controlled, sources, freezer): 
     cylinder(hass, 53)
     await tick(hass, freezer, cutoff)
     assert cutoff.hold_until is not None and cutoff.report()["failures"] == 0
+
+
+@pytest.mark.parametrize("weekly", [False, True])
+async def test_a_boost_over_a_stop_never_confirmed_is_left_alone(
+    hass,
+    controlled,  # noqa: F811
+    sources,
+    freezer,
+    weekly,
+):
+    entry, cutoff, calls = await begin(hass, controlled, reply=False)
+    hass.states.async_set("sensor.hw", 100)
+    cylinder(hass, 52.5)
+    await tick(hass, freezer, cutoff)
+    assert len(calls) == 1 and cutoff.status == "unconfirmed"
+    boost = {"mode": "temporary_override", "active": True, "until": None}
+    heater(hass, boost)
+    with patch.object(type(entry.runtime_data.dhw), "session_waiting", return_value=weekly):
+        for _ in range(4):
+            await tick(hass, freezer, cutoff, minutes=2)
+    assert len(calls) == 1 and cutoff.hold_until is None
+    assert cutoff.report()["standby_reason"] is not None

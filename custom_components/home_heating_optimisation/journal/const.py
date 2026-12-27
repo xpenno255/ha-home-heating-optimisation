@@ -46,6 +46,7 @@ KINDS = (
     "sensor_watch",
     "cycle_maintenance",
     "circulation",
+    "gentle",
 )
 # The advisor's, last in v0.41.0: no longer recorded, but stored ones can still be asked for.
 RETIRED_KINDS = ("recommendation", "advisor_report", "advisor_followup")

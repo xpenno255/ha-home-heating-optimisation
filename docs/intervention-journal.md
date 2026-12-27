@@ -32,7 +32,7 @@ Kinds: `decision`, `command_requested`, `command_sent`, `command_result`, `readb
 `manual_override`, `schedule_change`, `mode_change`, `handover`, `rollback`,
 `adjustment_note`, `gateway`, `energy`, `migration`, `dhw_schedule`, `dhw_cutoff`, `dhw_anticycle`,
 `optimum`, `preheat`, `warmup_boost`, `sensor_watch`, `cycle_maintenance`,
-`circulation`. `trial`, `recommendation`, `advisor_report` and `advisor_followup` events (some
+`circulation`, `gentle`. `trial`, `recommendation`, `advisor_report` and `advisor_followup` events (some
 with origin `advisor`) come from features that have been removed; stored ones can still be read.
 
 ## What is recorded

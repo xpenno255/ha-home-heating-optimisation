@@ -14,7 +14,7 @@ cylinder below the controller's reheat point (target minus differential).
 """
 
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 SECTION = "dhw_cutoff"
 MIN_MARGIN, MAX_MARGIN = 0.5, 10.0
@@ -140,6 +140,37 @@ def is_hold(mode):
         and mode.get("mode") == "temporary_override"
         and mode.get("active") is False
     )
+
+
+def is_boost(mode):
+    """Hot water switched on by the owner, whatever was asked for before."""
+    return (
+        isinstance(mode, dict)
+        and mode.get("active") is True
+        and str(mode.get("mode")).endswith("_override")
+    )
+
+
+def cloud_on(state, now):
+    """Whether the Evohome cloud entity shows its schedule to have hot water on now, or None.
+
+    It follows the schedule within a few minutes, when the RAMSES mode can take ten. It is
+    reported only when something changes, so its age says nothing; but it names the end of the
+    period, after which it is not believed.
+    """
+    status = state.attributes.get("status") if state is not None else None
+    if not isinstance(status, dict) or state.state in ("unavailable", "unknown"):
+        return None
+    shown, period = status.get("state_status"), status.get("setpoints")
+    if not isinstance(shown, dict) or not isinstance(period, dict):
+        return None
+    try:
+        ends = datetime.fromisoformat(period["next_sp_from"])
+        if ends <= now or shown["mode"] != "FollowSchedule":
+            return None
+        return {"On": True, "Off": False}.get(shown["state"])
+    except KeyError, TypeError, ValueError:
+        return None
 
 
 def cloud_override(state):

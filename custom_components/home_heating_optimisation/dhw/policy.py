@@ -31,6 +31,8 @@ OFF_DWELL_SECONDS = 600
 # A session opens late (after a restart, a boost or a hold) only with this much of its
 # window left, or half the window when that is shorter.
 MIN_REMAINING = timedelta(minutes=45)
+# A window may begin on the evening before, but a longer one is a slip of the keyboard.
+LONGEST_OVERNIGHT = timedelta(hours=12)
 SOURCE_STALE = timedelta(minutes=30)
 UNAVAILABLE = ("unavailable", "unknown", "none", "")
 TEMPORARY_MODES = ("temporary_override", "countdown_override")
@@ -83,8 +85,13 @@ def validation_error(values):
     if not valid_target(normal) or not valid_target(high) or high <= normal:
         return "dhw_invalid_targets"
     start, end = parse_time(values.get("window_start")), parse_time(values.get("window_end"))
-    if start is None or end is None or start >= end:
+    if start is None or end is None or start == end:
         return "dhw_invalid_window"
+    if start > end:
+        any_day = date(2026, 1, 1)
+        length = datetime.combine(any_day + timedelta(days=1), end)
+        if length - datetime.combine(any_day, start) > LONGEST_OVERNIGHT:
+            return "dhw_invalid_window"
     if values.get("enabled") and not all(values.get(k) for k in ENTITY_FIELDS):
         return "dhw_missing_entity"
     return None
@@ -185,10 +192,22 @@ def temperature_value(state, now):
 
 
 def window(day: date, cfg, zone):
-    """Timezone-aware start and end of the local window on one calendar day."""
-    start = datetime.combine(day, parse_time(cfg["window_start"]), tzinfo=zone)
-    end = datetime.combine(day, parse_time(cfg["window_end"]), tzinfo=zone)
-    return start, end
+    """Timezone-aware start and end of the local window that ends on one calendar day.
+
+    A start later than the end is on the evening before. The cylinder sensor asks for the
+    target only every 4 hours, and reports often only near the target it was told, so the
+    target is best raised at least that long before the hot water comes on.
+    """
+    start, end = parse_time(cfg["window_start"]), parse_time(cfg["window_end"])
+    begins = day - timedelta(days=1) if start > end else day
+    return datetime.combine(begins, start, tzinfo=zone), datetime.combine(day, end, tzinfo=zone)
+
+
+def _days(now, cfg, zone):
+    """Today and tomorrow, whose window may begin tonight: those with a session."""
+    today = now.astimezone(zone).date()
+    days = (today, today + timedelta(days=1))
+    return [day for day in days if WEEKDAYS[day.weekday()] in cfg["weekdays"]]
 
 
 def schedule_key(cfg):
@@ -211,15 +230,15 @@ def session_due(now, cfg, zone, armed_since, consumed):
     opens late. ``consumed`` is a high-watermark of local dates: clock or DST repeats never
     open a date twice.
     """
-    day = now.astimezone(zone).date()
-    if WEEKDAYS[day.weekday()] not in cfg["weekdays"]:
+    if armed_since is None:
         return None
-    if consumed is not None and day.isoformat() <= consumed:
-        return None
-    start, end = window(day, cfg, zone)
-    if armed_since is None or not armed_since <= start <= now <= latest_opening(start, end):
-        return None
-    return day, start, end
+    for day in _days(now, cfg, zone):
+        if consumed is not None and day.isoformat() <= consumed:
+            continue
+        start, end = window(day, cfg, zone)
+        if armed_since <= start <= now <= latest_opening(start, end):
+            return day, start, end
+    return None
 
 
 def session_missed(now, cfg, zone, armed_since, consumed):
@@ -240,11 +259,21 @@ def session_missed(now, cfg, zone, armed_since, consumed):
     return None
 
 
+def planned_target(cfg, local, now_set=None):
+    """The target a charge that begins at this local time is meant to have."""
+    if cfg["enabled"]:
+        for day in _days(local, cfg, local.tzinfo):
+            start, end = window(day, cfg, local.tzinfo)
+            if start <= local < end:
+                return cfg["high_target"]
+    return cfg["normal_target"] if cfg["enabled"] or now_set is None else now_set
+
+
 def next_window(now, cfg, zone):
     if not cfg["weekdays"]:
         return None
     today = now.astimezone(zone).date()
-    for offset in range(8):
+    for offset in range(9):
         day = today + timedelta(days=offset)
         if WEEKDAYS[day.weekday()] in cfg["weekdays"]:
             start, _ = window(day, cfg, zone)
@@ -261,8 +290,11 @@ class Evidence:
     reached: bool = False
     off_since: float | None = None
     schedule_off: bool = False
+    was_off: bool = False
+    early: bool = False  # the session began hours before Evohome's hot water period...
+    schedule_on: bool = False  # ...which has been seen to come on since
 
-    def observe(self, mono, demand, temperature, allowed, high):
+    def observe(self, mono, demand, temperature, allowed, high, scheduled=True):
         if demand is True:
             self.charged = True
             self.off_since = None
@@ -275,7 +307,20 @@ class Evidence:
             self.reached = True
         # An inactive mode can be the previous day's (live 10 Oct), so it counts only once
         # demand has stayed off for the whole dwell: see ``result``.
+        # On at first is the evening's own period, or an old reading of it: only one that comes
+        # on after an "off" is the session's.
+        if self.early and not self.schedule_on and self.was_off and allowed and scheduled:
+            # Whatever was heated before says nothing about it, unless it did the whole work.
+            self.schedule_on = True
+            if not self.reached:
+                self.charged, self.off_since = demand is True, None
+        self.was_off = self.was_off or allowed is False
         self.schedule_off = allowed is False
+
+    @property
+    def begun(self):
+        """The session's own charge has begun, or an earlier one did its work."""
+        return self.reached or (self.charged and (self.schedule_on or not self.early))
 
     def result(self, mono):
         """An early end established by evidence, or None to keep waiting."""
@@ -283,7 +328,10 @@ class Evidence:
             return None
         if self.reached:
             return "complete"
-        return "incomplete" if self.schedule_off else None
+        # A boost, or an earlier charge still heard as on, that ends before Evohome's period
+        # has begun is not the session.
+        over = self.schedule_off and (self.schedule_on or not self.early)
+        return "incomplete" if over else None
 
     def deadline_outcome(self):
         if not self.charged:

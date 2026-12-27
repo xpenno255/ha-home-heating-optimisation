@@ -407,8 +407,190 @@ async def test_boiler_uses_scheduled_water_heater_target(hass, controlled, sourc
     assert boiler.data.cylinder_target == 50.0
     assert boiler.override == "shadow"
     await at(hass, freezer, schedule, monday(4))
+    await schedule.step()
     await boiler.async_refresh()
+    # Known as soon as the controller shows it, not only once the whole session is over.
+    assert schedule.status == "elevated" and not schedule.uncertain
+    assert boiler.data.cylinder_target == 60.0 and boiler.data.cylinder_target_known
+    heater(hass, 55.0)
+    assert schedule.uncertain
+
+
+async def test_a_target_not_shown_by_the_controller_is_not_known(
+    hass, controlled, sources, freezer
+):  # noqa: F811
+    entry, schedule, _ = await begin(hass, controlled, freezer, reply=False)
+    boiler = entry.runtime_data.controls.boiler
+    await at(hass, freezer, schedule, monday(4))
+    await schedule.step()
+    await boiler.async_refresh()
+    assert not boiler.data.cylinder_target_known
     assert any("not yet confirmed" in f for f in boiler.data.disabled_features)
+    # Nor while it is being put back.
+    heater(hass, 60.0)
+    await schedule.step()
+    assert not schedule.uncertain
+    await at(hass, freezer, schedule, monday(6))
+    assert schedule.status == "restoring" and schedule.uncertain
+
+
+def sunday(hour, minute=0):
+    return datetime(2026, 9, 27, hour, minute, tzinfo=LONDON)
+
+
+async def overnight(hass, controlled, freezer, **extra):  # noqa: F811
+    """Mondays, from 23:00 on Sunday until 06:00; now Sunday, 22:00."""
+    with patch(f"{__name__}.SUNDAY_NIGHT", sunday(22)):
+        return await begin(hass, controlled, freezer, window_start="23:00:00", **extra)
+
+
+async def test_a_window_that_begins_the_evening_before(hass, controlled, sources, freezer):  # noqa: F811
+    _, schedule, writes = await overnight(hass, controlled, freezer)
+    heater(hass, active=False)
+    # An evening charge whose end has not been heard yet is not the session.
+    hass.states.async_set("sensor.hw", 100)
+    await at(hass, freezer, schedule, sunday(22, 59))
+    assert writes == [] and schedule.report()["next_window"].startswith("2026-09-27T23:00")
+    await at(hass, freezer, schedule, sunday(23))
+    assert [w["setpoint"] for w in writes] == [60.0]
+    heater(hass, 60.0, active=False)
+    hass.states.async_set("sensor.hw", 0)
+    for _ in range(4):
+        await at(hass, freezer, schedule, minutes=15)
+    assert len(writes) == 1 and schedule.status == "elevated"
+    # Evohome's own period, and the target reached.
+    await at(hass, freezer, schedule, monday(4))
+    heater(hass, 60.0)
+    hass.states.async_set("sensor.hw", 100)
+    await at(hass, freezer, schedule, minutes=70)
+    hass.states.async_set("sensor.cylinder", 61.0, {"unit_of_measurement": "°C"})
+    hass.states.async_set("sensor.hw", 0)
+    await at(hass, freezer, schedule, minutes=1)
+    await at(hass, freezer, schedule, minutes=10)
+    assert [w["setpoint"] for w in writes] == [60.0, 50.0]
+    await at(hass, freezer, schedule, minutes=2)
+    assert schedule.store.data["weekly"] == {
+        "day": "2026-09-28",
+        "outcome": "complete",
+        "skipped": None,
+    }
+    await at(hass, freezer, schedule, monday(23, 30))  # Tuesday has none
+    assert len(writes) == 2
+
+
+async def test_an_evening_period_still_on_when_the_window_begins(
+    hass,
+    controlled,  # noqa: F811
+    sources,
+    freezer,
+):
+    _, schedule, writes = await overnight(hass, controlled, freezer)
+    hass.states.async_set("sensor.hw", 100)  # on by the schedule, and heating
+    await at(hass, freezer, schedule, sunday(23))
+    await at(hass, freezer, schedule, minutes=10)
+    assert not schedule.store.data["transaction"].get("charged")
+    hass.states.async_set("sensor.hw", 0)
+    heater(hass, 60.0, active=False)
+    for _ in range(3):
+        await at(hass, freezer, schedule, minutes=15)
+    assert len(writes) == 1 and schedule.status == "elevated"
+    # The morning's, which Evohome ends before the cylinder is hot.
+    await at(hass, freezer, schedule, monday(4))
+    heater(hass, 60.0)
+    hass.states.async_set("sensor.hw", 100)
+    await at(hass, freezer, schedule, minutes=30)
+    assert schedule.store.data["transaction"]["charged"]
+    hass.states.async_set("sensor.hw", 0)
+    heater(hass, 60.0, active=False)
+    await at(hass, freezer, schedule, minutes=1)
+    await at(hass, freezer, schedule, minutes=10)
+    assert [w["setpoint"] for w in writes] == [60.0, 50.0]
+    # Hot already in the evening is as good.
+    ev = Evidence(early=True)
+    ev.observe(0, True, 61.0, True, 60)
+    ev.observe(10, False, None, True, 60)
+    assert ev.begun and ev.result(700) == "complete"
+
+
+def test_heat_of_the_evening_is_not_the_morning_charge():
+    ev = Evidence(early=True)
+    ev.observe(0, True, 48.0, False, 60)  # still heard as on at 23:00
+    ev.observe(60, False, 50.0, False, 60)
+    ev.observe(18_000, False, 45.0, True, 60)  # 04:00, and the boiler has yet to follow
+    assert ev.schedule_on and not ev.begun and ev.result(18_001) is None
+    ev.observe(18_010, False, 45.0, False, 60)
+    assert ev.result(20_000) is None
+    ev.observe(20_000, True, 45.0, True, 60)
+    assert ev.begun
+    # Heating already when the period is seen to come on: that is its charge.
+    ev = Evidence(early=True)
+    ev.observe(0, False, 48.0, False, 60)
+    ev.observe(18_000, True, 20.0, False, 60)
+    assert not ev.begun
+    ev.observe(18_600, True, 25.0, True, 60)
+    assert ev.begun
+
+
+async def test_that_a_charge_began_is_saved_in_every_session(hass, controlled, sources, freezer):  # noqa: F811
+    _, schedule, _ = await overnight(hass, controlled, freezer)
+    schedule._charge_saved = "last week's"
+    await at(hass, freezer, schedule, sunday(23))
+    heater(hass, 60.0, active=False)
+    await at(hass, freezer, schedule, monday(4))
+    heater(hass, 60.0)
+    hass.states.async_set("sensor.hw", 100)
+    await hass.async_block_till_done()
+    schedule._observe()
+    await at(hass, freezer, schedule, minutes=1)
+    stored = await schedule.store.backend.async_load()
+    assert stored["state"]["transaction"]["charged"] is True
+
+
+@pytest.mark.parametrize("charged", [False, True])
+async def test_a_restart_in_the_night_before_the_hot_water(
+    hass,
+    controlled,  # noqa: F811
+    sources,
+    freezer,
+    charged,
+):
+    entry, schedule, writes = await overnight(hass, controlled, freezer)
+    await at(hass, freezer, schedule, sunday(23))
+    # An evening charge not heard to have ended is no reason to lose the session.
+    heater(hass, 60.0, active=False)
+    hass.states.async_set("sensor.hw", 100)
+    await at(hass, freezer, schedule, minutes=30)
+    if charged:
+        heater(hass, 60.0)
+        await at(hass, freezer, schedule, minutes=30)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [w["setpoint"] for w in writes] == [60.0, 50.0]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    schedule = entry.runtime_data.dhw
+    schedule._mono = lambda: dt_util.utcnow().timestamp()
+    for _ in range(3):
+        await at(hass, freezer, schedule, minutes=3)
+    if charged:
+        assert len(writes) == 2 and schedule.store.data["weekly"]["outcome"] == "interrupted"
+    else:
+        assert [w["setpoint"] for w in writes] == [60.0, 50.0, 60.0]
+        assert schedule.status == "elevated" and schedule.store.data["weekly_problem"] is None
+
+
+def test_the_length_of_a_window_over_midnight():
+    cfg = dhw_config(with_dhw({}, window_start="23:00:00", window_end="07:00:00"))
+    assert validation_error(cfg) is None
+    assert validation_error({**cfg, "window_start": "07:00:00"}) == "dhw_invalid_window"
+    assert validation_error({**cfg, "window_start": "18:59:00"}) == "dhw_invalid_window"
+    armed = sunday(12)
+    assert session_due(sunday(22, 59), cfg, LONDON, armed, None) is None
+    for now in (sunday(23), monday(0, 30), monday(6)):
+        assert session_due(now, cfg, LONDON, armed, None)[0].isoformat() == "2026-09-28"
+        assert session_due(now, cfg, LONDON, armed, "2026-09-28") is None
+    assert session_due(monday(6, 30), cfg, LONDON, armed, None) is None
+    assert next_window(monday(0), cfg, LONDON) == sunday(23) + timedelta(days=7)
 
 
 async def test_options_flow_validates_and_rearms(hass, config, sources):

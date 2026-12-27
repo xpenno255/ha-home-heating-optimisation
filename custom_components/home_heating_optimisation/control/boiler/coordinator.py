@@ -202,6 +202,7 @@ class BFCCoordinatorData:
     # Why the boiler is stood down (the Evohome controller is in away or off), or None. The
     # boiler then runs as in shadow whatever ``override`` says.
     passive_reason: str | None = None
+    gentle_target: float | None = None  # the flow target gentle heating holds, if it does
     last_run: datetime | None = None
     last_write: datetime | None = None
     last_written_setpoint: float | None = None
@@ -241,6 +242,7 @@ class BFCCoordinatorData:
     confirmed_setpoint: float | None = None
     write_status: str = "not_attempted"
     dhw_active: bool = False
+    cylinder_target_known: bool = False  # not the configured stand-in, nor about to change
     dhw_source: str = "none"
     cylinder_target: float | None = None
     dhw_charge_minutes: float = 0.0
@@ -332,6 +334,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         dhw_boiler_config=None,
         dhw_elevated=None,
         passive_hint=None,
+        gentle_hint=None,
+        dhw_flow_hint=None,
+        dhw_unheard=None,
     ) -> None:
         self._cycle_lock = asyncio.Lock()
         self._target_pending = target_pending or (lambda: False)
@@ -400,6 +405,16 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         # ``() -> str | None``: why the integration must stand down (see Controls.passive_reason).
         self._passive_hint = passive_hint or (lambda: None)
         self._passive_reason: str | None = None
+        # ``() -> float | None``: the flow target gentle heating is holding, or None while the
+        # conventional strategy has the boiler (see control.gentle_watch).
+        self._gentle_hint = gentle_hint or (lambda: None)
+        # ``() -> float | None``: a hotter flow for hot water at more power, from the same place.
+        self._dhw_flow_hint = dhw_flow_hint or (lambda: None)
+        self._dhw_hint = None  # as last given
+        self._hotter_written = False  # the last flow target sent was the hotter one
+        # ``() -> bool``: the cylinder is being heated though its valve was not heard to open.
+        self._dhw_unheard = dhw_unheard or (lambda: False)
+        self._gentle_target: float | None = None
         self._enabled = bool(store.get("enabled", True))
         self._override = str(
             store.get("mode_override", self._config.get("mode_override", DEFAULT_OVERRIDE))
@@ -522,8 +537,11 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
 
     @property
     def _active_override(self) -> str:
-        """The mode the boiler runs in: shadow while the Evohome controller is away or off."""
-        return OVERRIDE_SHADOW if self._passive_reason else self._override
+        """The mode the conventional strategy runs in: shadow while the Evohome controller is
+        away or off, and while gentle heating holds the flow target."""
+        if self._passive_reason or self._gentle_target is not None:
+            return OVERRIDE_SHADOW
+        return self._override
 
     @property
     def _control(self) -> ControlState:
@@ -1322,6 +1340,35 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         self._journal_last[key] = value
         return True
 
+    def _gentle_now(self) -> float | None:
+        try:
+            return self._gentle_hint()
+        except Exception:  # noqa: BLE001 - gentle heating must never break the cycle
+            _LOGGER.debug("BFC: gentle heating hint failed", exc_info=True)
+            return None
+
+    def _dhw_on_unheard(self) -> bool:
+        try:
+            return self._dhw_unheard()
+        except Exception:  # noqa: BLE001 - gentle heating must never break the cycle
+            _LOGGER.debug("BFC: hot water hint failed", exc_info=True)
+            return False
+
+    def _hotter_dhw(self, target: float | None) -> float | None:
+        """The hot water flow target, or the hotter one that goes with more power."""
+        self._dhw_hint = None
+        try:
+            hint = self._dhw_hint = self._dhw_flow_hint()
+        except Exception:  # noqa: BLE001 - gentle heating must never break the cycle
+            _LOGGER.debug("BFC: hot water flow hint failed", exc_info=True)
+            return target
+        return target if None in (hint, target) else max(target, hint)
+
+    def note_own_value(self, value: float, now: datetime) -> None:
+        """A flow target of ours: seen on the boiler, it was not set by hand."""
+        self._own_values = [v for v in self._own_values if now - v[1] < OWN_VALUE_AGE]
+        self._own_values.append((value, now))
+
     async def _perform(self, decision: Decision) -> bool:
         """Perform the write. Returns True only on a confirmed successful call.
 
@@ -1345,7 +1392,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         # are kept at the standard journal level.
         routine = not decision.target_changed
         self._journal("command_requested", {**command, "outcome": "requested"}, routine=routine)
-        if not self._write_guard():
+        # Gentle heating may have taken the boiler since this cycle began.
+        if not self._write_guard() or self._gentle_now() is not None:
             self._last_write_failure = "blocked"
             self._journal("command_result", {**command, "outcome": "blocked"})
             return False
@@ -1362,8 +1410,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         elif unit == "K":
             value += 273.15
         now = dt_util.utcnow()
-        self._own_values = [v for v in self._own_values if now - v[1] < OWN_VALUE_AGE]
-        self._own_values.append((decision.setpoint, now))
+        self.note_own_value(decision.setpoint, now)
         try:
             async with asyncio.timeout(ACTUATOR_CALL_TIMEOUT):
                 await self.hass.services.async_call(
@@ -1719,12 +1766,13 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
     async def _cycle(self) -> BFCCoordinatorData:
         now = dt_util.utcnow()
         cfg = self._config
-        was_passive = self._passive_reason is not None
+        was_passive = self._passive_reason is not None or self._gentle_target is not None
         try:
             self._passive_reason = self._passive_hint() or None
         except Exception:  # noqa: BLE001 - the controller check must never break the cycle
             self._passive_reason = None
-        if (self._passive_reason is not None) != was_passive:
+        self._gentle_target = self._gentle_now()
+        if (self._passive_reason is not None or self._gentle_target is not None) != was_passive:
             # As for a change of the mode select: no trim, timer or filter carries over from
             # before a stand-down, which may have lasted a fortnight.
             self._auto_control = ControlState()
@@ -1816,6 +1864,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
         )
         d.dhw_active = self._dhw_tracker.update(relay, inferred, definite_off, now)
         d.dhw_source = self._dhw_tracker.source
+        if not d.dhw_active and self._dhw_on_unheard():
+            d.dhw_active, d.dhw_source = True, "boiler_call"
         if relay is None and not all_zones_valid:
             disabled.append("DHW detection degraded (relay or complete fresh zones required)")
 
@@ -1832,6 +1882,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             target_reading
             if target_reading is not None and 30 <= target_reading <= 90
             else self._opt(CONF_DHW_TARGET, DEFAULT_DHW_TARGET)
+        )
+        d.cylinder_target_known = not self._target_pending() and (
+            not target_entity or d.cylinder_target == target_reading
         )
         if target_entity and target_reading is None:
             disabled.append("cylinder target unavailable; using configured target")
@@ -2029,6 +2082,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             floor = self._spread_floor(curve_params)
             if floor is not None and floor > heating_value:
                 heating_value = d.spread_flow_floor = floor
+        hotter = False
         if d.dhw_active:
             params = self._dhw_params()
             fallback = self._opt(CONF_DHW_FALLBACK_FLOW, params.dhw_flow_max)
@@ -2046,6 +2100,8 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             target, d.dhw_flow_source = hot_cylinder_flow(
                 target, d.cylinder_temp, self._dhw_elevated(), hot["hot_flow"], hot["hot_threshold"]
             )
+            target = self._hotter_dhw(target)
+            hotter = target is not None and target == self._dhw_hint
         else:
             target = d.curve if physical_mode is Mode.IDLE else heating_value
         d.requested_target = target
@@ -2155,6 +2211,9 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             or limits_changed
             or fallback_needed
             or completion_needed
+            # Hotter water comes and goes with the boiler's power, which does not wait either.
+            or hotter
+            or self._hotter_written
             or d.max_flow != self._last_max_flow,
             hysteresis_params=self._hysteresis_params(),
         )
@@ -2163,6 +2222,10 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             decision.setpoint if decision.action is Action.WRITE else decision.would_write
         )
         d.would_write = decision.would_write
+        d.gentle_target = self._gentle_target
+        if self._gentle_target is not None:
+            d.flow_setpoint = self._gentle_target
+            d.reason = f"gentle heating has the boiler; {d.reason}"
         if self._journal_changed("decision", (d.mode, d.action, d.reason, d.would_write)):
             self._journal(
                 "decision",
@@ -2195,6 +2258,7 @@ class BFCCoordinator(DataUpdateCoordinator[BFCCoordinatorData]):
             )
         wrote_ok = await self._perform(decision)
         if decision.action is Action.WRITE and wrote_ok:
+            self._hotter_written = hotter
             self._hub.record_write(decision.setpoint, now, decision.target_changed)
             readback = temp(CONF_FLOW_SETPOINT_ENTITY, None)
             if readback is not None and abs(readback - decision.setpoint) <= 0.5:
