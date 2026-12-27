@@ -245,6 +245,39 @@ class BoilerCyclingSensor(ControlSensor):
         }
 
 
+class GentleSensor(SensorEntity):
+    """What gentle heating is doing, or in shadow would be doing. Only there once set up."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_name = "Gentle heating"
+    _attr_icon = "mdi:radiator"
+    _unrecorded_attributes = frozenset({"rooms", "observed"})
+
+    def __init__(self, controls):
+        self.controls = controls
+        self.entity_id = f"sensor.{DOMAIN}_gentle_heating"
+        self._attr_unique_id = f"{controls.entry.entry_id}:control:gentle"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, controls.entry.entry_id)},
+            name=NAME,
+            sw_version=VERSION,
+            manufacturer=NAME,
+            model="Heating control and analytics",
+        )
+
+    async def async_added_to_hass(self):
+        self.async_on_remove(self.controls.gentle.add_listener(self.async_write_ha_state))
+
+    @property
+    def native_value(self):
+        return self.controls.gentle.status
+
+    @property
+    def extra_state_attributes(self):
+        return {k: v for k, v in self.controls.gentle_report().items() if k != "status"}
+
+
 class ControlDHW(ControlEntity, BinarySensorEntity):
     def __init__(self, controls):
         super().__init__(controls, "boiler", "dhw")
@@ -275,6 +308,39 @@ class ControlMode(ControlEntity, SelectEntity):
         self.async_write_ha_state()
 
 
+class GentleMode(SelectEntity):
+    """Whether gentle heating runs the house, or only shows what it would do."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_name = "Gentle heating mode"
+    _attr_icon = "mdi:radiator"
+    _attr_options = ["shadow", "active"]
+
+    def __init__(self, controls):
+        self.controls = controls
+        self.entity_id = f"select.{DOMAIN}_gentle_heating_mode"
+        self._attr_unique_id = f"{controls.entry.entry_id}:control:gentle:mode"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, controls.entry.entry_id)},
+            name=NAME,
+            sw_version=VERSION,
+            manufacturer=NAME,
+            model="Heating control and analytics",
+        )
+
+    async def async_added_to_hass(self):
+        self.async_on_remove(self.controls.gentle.add_listener(self.async_write_ha_state))
+
+    @property
+    def current_option(self):
+        return self.controls.gentle.mode
+
+    async def async_select_option(self, option):
+        await self.controls.set_gentle_mode(option)
+        self.async_write_ha_state()
+
+
 def sensors(controls):
     if not controls.boiler:
         return []
@@ -283,6 +349,7 @@ def sensors(controls):
     return (
         [
             RoomsOverviewSensor(controls),
+            *([GentleSensor(controls)] if controls.gentle.cfg["mode"] != "off" else []),
             BoilerEfficiencySensor(controls),
             BoilerRollingEfficiencySensor(controls, "24h", "24 hours"),
             BoilerRollingEfficiencySensor(controls, "7d", "7 days"),

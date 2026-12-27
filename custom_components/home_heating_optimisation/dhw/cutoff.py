@@ -27,6 +27,7 @@ from .cutoff_policy import (
     cloud_override,
     cutoff_config,
     cutoff_temperature,
+    is_boost,
     is_hold,
     recent_temperature,
     should_release,
@@ -134,6 +135,10 @@ class DhwCutoff:
         elif demand is True and self.charge_since is None:
             self.charge_since = now
         if self.hold_until is not None and now >= self.hold_until:
+            self._clear()
+        if self.hold_until is not None and is_boost(mode):
+            # Not ours any more, heard to have begun or not: nothing is sent over it.
+            self._event("taken_over", {"mode": mode})
             self._clear()
         if self.hold_until is not None:
             if weekly:

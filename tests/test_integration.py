@@ -130,6 +130,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
     config["scorecard"] = {"globe_entity": "sensor.globe", "globe_room": "study"}
     config["away"] = {"enabled": True, "people": ["person.a"], "first_k": 0.5}
     config["sensor_watch"] = {"sensor_watch_enabled": True, "sensor_stale_minutes": 240}
+    config["gentle"] = {"mode": "shadow", "main_rooms": ["study"]}
     entry = await setup(hass, config)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
@@ -153,6 +154,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
         "scorecard",
         "away",
         "sensor_watch",
+        "gentle",
     ):
         assert saved[section] == config[section], section
 

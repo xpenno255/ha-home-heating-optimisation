@@ -1,6 +1,7 @@
 """Consolidated comfort and boiler control, and observations."""
 
 import logging
+from copy import deepcopy
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -10,7 +11,9 @@ from homeassistant.helpers import entity_registry as er
 
 from .analytics.coordinator import AnalyticsCoordinator
 from .card import async_register_card
-from .const import DOMAIN
+from .const import DOMAIN, effective_config
+from .control.gentle_policy import SECTION as GENTLE
+from .control.gentle_policy import only_live_changed
 from .control.runtime import Controls
 from .control.sensor_watch import SensorWatch
 from .coordinator import HeatingCoordinator
@@ -151,6 +154,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingEntry) -> bool:
 
 
 async def async_reload(hass: HomeAssistant, entry: HeatingEntry) -> None:
+    """Apply changed options: by a reload, unless they are only read as they stand."""
+    heating, new = getattr(entry, "runtime_data", None), effective_config(entry)
+    if heating is not None and only_live_changed(heating.saved_config, new):
+        # A reload in the middle of a hot water run would end a raised cylinder target.
+        heating.saved_config, heating.config[GENTLE] = new, deepcopy(new[GENTLE])
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

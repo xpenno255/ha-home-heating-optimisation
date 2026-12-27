@@ -49,6 +49,7 @@ get_journal:
             - sensor_watch
             - cycle_maintenance
             - circulation
+            - gentle
     room_id:
       selector:
         text:

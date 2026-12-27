@@ -322,6 +322,9 @@ class OTCoordinatorData:
     spread_mode: str = "off"
     spread_applied: bool = False
     preheat_push_k: float = 0.0
+    # Gentle heating runs the house, and what it tells this zone (None: the plain target).
+    gentle: bool = False
+    gentle_setpoint: float | None = None
     # Model
     mrt_steady_state: float | None = None
     operative_temp: float | None = None
@@ -386,6 +389,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         overdrive_settings=None,
         away_setback=None,
         spread_hint=None,
+        gentle_hint=None,
+        gentle_until=None,
         cycle_hint=None,
         passive_hint=None,
         stale_limit=None,
@@ -415,6 +420,10 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # (lift K, mode) from the house's heat spreading (see control.spread).
         self._spread_hint = spread_hint or (lambda _now: (None, "off"))
         self._cycle_hint = cycle_hint
+        # ``() -> (steering, target for the zone or None)``: see control.gentle_watch.
+        self._gentle_hint = gentle_hint or (lambda: (False, None))
+        # ``() -> datetime | None``: when a radiator turned down for hot water must be back.
+        self._gentle_until = gentle_until or (lambda: None)
         self._last_cycle_proposal = None
         self._cycle_limit = 0.0
         # ``() -> str | None``: why the integration must stand down (the Evohome controller
@@ -725,6 +734,28 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         if preheating or k is None or not math.isfinite(k) or k < 0:
             return None, mode
         return round(min(k, SPREAD_MAX_K), 1), mode
+
+    def _override_minutes(self, now: datetime) -> int:
+        """How long the next override lasts: never past the end of a hot water run by much."""
+        minutes = int(self._config.get(CONF_OVERRIDE_DURATION, DEFAULT_OVERRIDE_DURATION))
+        try:
+            until = self._gentle_until()
+        except Exception:  # noqa: BLE001 - gentle heating must never break the room cycle
+            _LOGGER.debug("OT %s: gentle heating hint failed", self.room_name, exc_info=True)
+            until = None
+        if until is None:
+            return minutes
+        return max(5, min(minutes, math.ceil((until - now).total_seconds() / 60)))
+
+    def _gentle_now(self) -> tuple[bool, float | None]:
+        """Whether gentle heating runs the house, and what it tells this zone."""
+        try:
+            steering, target = self._gentle_hint()
+        except Exception:  # noqa: BLE001 - gentle heating must never break the room cycle
+            _LOGGER.debug("OT %s: gentle heating hint failed", self.room_name, exc_info=True)
+            return False, None
+        usable = isinstance(target, (int, float)) and math.isfinite(target)
+        return bool(steering), float(target) if steering and usable else None
 
     def _away_now(self, now) -> tuple[float, str]:
         """The away setback right now, whatever the room's window; never negative."""
@@ -2140,11 +2171,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 "entity_id": primary,
                 "mode": "temporary_override",
                 "setpoint": setpoint,
-                "duration": {
-                    "minutes": int(
-                        self._config.get(CONF_OVERRIDE_DURATION, DEFAULT_OVERRIDE_DURATION)
-                    )
-                },
+                "duration": {"minutes": self._override_minutes(dt_util.utcnow())},
             }
         else:
             data = {"entity_id": primary, "mode": "follow_schedule"}
@@ -2485,14 +2512,19 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # --- policy -----------------------------------------------------------
         window_ids = geometry.window_contacts if geometry else []
         preheat_mode, preheat_now, preheat_planned = self._preheat_now(now, zone, preheat_goal)
-        if passive:
+        d.gentle, d.gentle_setpoint = self._gentle_now() if passive is None else (False, None)
+        if passive or d.gentle:
             preheat_mode, preheat_now, preheat_planned = "off", False, False
         preheating = preheat_now and preheat_mode == "active"
         preferred = self._config.get("air_temp_sensor") or (
             geometry.preferred_air_temperature_entity if geometry else None
         )
         d.overdrive_k = self._overdrive_now(
-            d, now, preheating, hold=self._hold_overdrive(d, now, preferred)
+            d,
+            now,
+            # Gentle heating stands in for every push of ours, and none may learn from it.
+            preheating or d.gentle,
+            hold=not d.gentle and self._hold_overdrive(d, now, preferred),
         )
         self._store.set(
             "overdrive",
@@ -2507,7 +2539,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         )
         d.overdrive_hold_k = round(self._overdrive.hold, 2)
         d.preheat_push_k = self._preheat_push() if preheating else 0.0
-        d.spread_k, d.spread_mode = self._spread_now(now, preheating or passive is not None)
+        d.spread_k, d.spread_mode = self._spread_now(
+            now, preheating or passive is not None or d.gentle
+        )
         computed = to_zone(d.air_setpoint, d.sensor_offset_k)
         window_open = self._any_on(window_ids)
         if window_open:
@@ -2536,6 +2570,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             hub_enabled=hub_data.global_enabled if hub_data else True,
             holiday_mode=self._is_on(ENTITY_HOLIDAY_MODE) is True,
             passive_reason=passive,
+            gentle_setpoint=d.gentle_setpoint,
             within_time_window=d.time_window_active,
             shadow_mode=self._mode != MODE_ACTIVE,
             computed_setpoint=computed,
@@ -2549,7 +2584,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             # Pre-heating means the room is below where it is being taken.
             room_wants_heat=preheating
             or (
-                d.air_temp is not None
+                d.gentle_setpoint is None
+                and d.air_temp is not None
                 and d.air_setpoint is not None
                 and d.air_temp <= d.air_setpoint + 1e-6
             ),
@@ -2591,6 +2627,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             and self.predictive_maintenance_enabled
             and decision.state in (State.ACTIVE, State.SHADOW)
             and not window_open
+            and not d.gentle
         ):
             self._cycle_shadow(d, inputs, zone_push)
         if preheat_now and preheat_mode == "active":

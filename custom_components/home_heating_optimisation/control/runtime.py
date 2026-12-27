@@ -5,10 +5,12 @@ import logging
 from dataclasses import asdict
 from datetime import timedelta
 
+from homeassistant.components import persistent_notification as pn
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN
@@ -27,12 +29,14 @@ from .comfort.const import CONF_RUN_INTERVAL
 from .comfort.coordinator import AIR_QUIET, OTCoordinator
 from .comfort.hub import OTHubData
 from .cycle_watch import CycleWatch
+from .gentle_watch import GentleWatch
 from .sensor_watch import stale_limit
 from .spread import CALLING_DEMAND, Spread, SpreadInputs, SpreadRoom
 from .store import ControlStore
 from .system_mode import SystemModeGate
 
 _LOGGER = logging.getLogger(__name__)
+STORED_LIMIT = "gentle_stored_limit"  # in the settings, and the repair about it
 
 # How long a user-facing service waits for a coordinator refresh before returning.
 # The refresh itself keeps running; only the wait is bounded.
@@ -89,6 +93,7 @@ class Controls:
         self.away = None
         self.spread = Spread()
         self.cycle_watch = CycleWatch(hass, self.journal_event)
+        self.gentle = GentleWatch(hass, self)
         self.closed = False
         self.ready = False
         self.lock = asyncio.Lock()
@@ -223,6 +228,9 @@ class Controls:
             preheat_rooms=self.preheat_rooms,
             flow_floor=self.spread_flow_floor,
             passive_hint=self.passive_reason,
+            gentle_hint=self.gentle.boiler_target,
+            dhw_flow_hint=self.gentle.water_flow,
+            dhw_unheard=self.gentle.water_unheard,
         )
         # Do not act while configuration and all entities are still restoring.
         self.boiler.override = "shadow"
@@ -248,6 +256,8 @@ class Controls:
                 away_setback=self.away_setback,
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
                 cycle_hint=self.cycle_watch.estimate,
+                gentle_hint=lambda rid=room_id: self.gentle.room_target(rid),
+                gentle_until=lambda rid=room_id: self.gentle.room_until(rid),
                 passive_hint=self.passive_reason,
                 stale_limit=lambda: stale_limit(self.heating.config),
             )
@@ -603,6 +613,9 @@ class Controls:
             async_listen_stop(self.hass, self._flush, EVENT_HOMEASSISTANT_FINAL_WRITE)
         )
         self.cycle_watch.start(self.config["boiler"]["config"])
+        self.gentle.restore(self.settings.get("gentle_memory"))
+        self.gentle.stored.restore(self.settings.get(STORED_LIMIT))
+        self.gentle.start()
         for c in self.rooms.values():
             c.mark_restore_complete()
         for subscribe in (
@@ -630,6 +643,9 @@ class Controls:
             for scope, mode in self.settings.get("modes", {}).items():
                 if scope == "boiler":
                     self.boiler.override = mode
+                elif scope == "gentle":
+                    if self.gentle.cfg["mode"] != "off":
+                        self.gentle.set_mode(mode)
                 elif scope in self.rooms:
                     self.rooms[scope].mode = mode
         await self.refresh()
@@ -655,6 +671,106 @@ class Controls:
                 scope,
                 REFRESH_WAIT_TIMEOUT,
             )
+
+    async def set_gentle_mode(self, mode):
+        """Gentle heating's own mode. Active still waits while the boiler is not in auto."""
+        async with self.lock:
+            if mode not in ("shadow", "active"):
+                raise ServiceValidationError("Unknown controller or mode")
+            cfg = self.gentle.cfg
+            if mode == "active":
+                if cfg["mode"] == "off" or not cfg["cap_entity"] or not cfg["pump_entity"]:
+                    raise ServiceValidationError(
+                        "Set up gentle heating in the options first, with the boiler's pump and "
+                        "power limit"
+                    )
+                if reason := self.guard_reason("boiler", passive=False):
+                    raise ServiceValidationError(reason)
+            previous = self.gentle.mode
+            self.settings.set("modes", {**self.settings.get("modes", {}), "gentle": mode})
+            await self.settings.async_save()
+            self.gentle.set_mode(mode)
+            self._clear_gentle_problem()
+            self.journal_event(
+                "mode_change",
+                "boiler",
+                {"what": "gentle", "from": previous, "to": mode, "outcome": "applied"},
+                origin="user",
+            )
+
+    def _clear_gentle_problem(self):
+        ir.async_delete_issue(self.hass, DOMAIN, "gentle_heating_stopped")
+        pn.async_dismiss(self.hass, f"{DOMAIN}_gentle_heating")
+
+    def gentle_failed(self, fault):
+        """Gentle heating met a fault: conventional control goes on, and the user is told."""
+        self.gentle.mode = "shadow"
+        self.settings.set("modes", {**self.settings.get("modes", {}), "gentle": "shadow"})
+        self.hass.async_create_task(self._save_settings(), "hho save gentle mode")
+        why = fault.replace("_", " ")
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            "gentle_heating_stopped",
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="gentle_heating_stopped",
+            translation_placeholders={"reason": why},
+        )
+        pn.async_create(
+            self.hass,
+            f"Gentle heating stopped itself: {why}. Normal control has taken over and the "
+            "house is still being heated. Choose Active for gentle heating to try it again.",
+            title="Heating: back to normal control",
+            notification_id=f"{DOMAIN}_gentle_heating",
+        )
+
+    def gentle_stored_limit(self, held):
+        """The boiler's stored power limit cannot be put back, or (None) it is as it was."""
+        if held is None:
+            ir.async_delete_issue(self.hass, DOMAIN, STORED_LIMIT)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            STORED_LIMIT,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=STORED_LIMIT,
+            translation_placeholders={
+                "entity": held["entity"],
+                "back": f"{held['back']:g}",
+                "to": f"{held['to']:g}",
+            },
+        )
+
+    async def gentle_save_limit(self, held) -> bool:
+        """Note what must be put back; whether it is on disk, for only then may it be raised."""
+        if not self.settings.ready:
+            return False
+        self.settings.set(STORED_LIMIT, held)
+        try:
+            return await self.settings.async_save(verify=(STORED_LIMIT,))
+        except Exception:  # noqa: BLE001 - the caller does without
+            _LOGGER.warning("Could not save the boiler's stored power limit", exc_info=True)
+            return False
+
+    def gentle_remember(self):
+        """Keep what a restart needs, whenever the phase changes."""
+        if not self.settings.ready:
+            return
+        at = self.gentle.last_burn_at
+        memory = {
+            "aim": self.gentle.aim,
+            "last_burn_at": at.isoformat() if at else None,
+            "cold_at": self.gentle.cold_at.isoformat() if self.gentle.cold_at else None,
+            "warmups": self.gentle.lessons,
+            "water": self.gentle.water_memory(),
+        }
+        if memory != self.settings.get("gentle_memory"):
+            self.settings.set("gentle_memory", memory)
+            self.hass.async_create_task(self._save_settings(), "hho save gentle heating")
 
     async def set_mode(self, scope, mode):
         async with self.lock:
@@ -728,7 +844,14 @@ class Controls:
             "system_mode": self.system_mode.report(),
             "spread": self.spread_report(),
             "circulation": self.cycle_watch.report(),
+            "gentle": self.gentle_report(),
         }
+
+    def gentle_report(self):
+        try:
+            return self.gentle.report()
+        except Exception as err:  # noqa: BLE001 - reporting must not break the report
+            return {"status": "error", "last_error": f"{type(err).__name__}: {err}"}
 
     def dhw_report(self):
         schedule = getattr(self.heating, "dhw", None)
@@ -913,6 +1036,8 @@ class Controls:
     async def stop(self):
         first = not self.closed
         self.cycle_watch.stop()
+        if first:
+            await self.gentle.hand_back()
         self.closed = True
         self.ready = False
         # Stop callbacks before cancelling in-flight updates; no later call may acquire ownership.

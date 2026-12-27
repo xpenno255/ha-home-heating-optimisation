@@ -136,6 +136,10 @@ class PolicyInputs:
     # wanted now is sent again rather than assumed to be in force.
     unconfirmed_setpoint: float | None = None
     params: PolicyParams = field(default_factory=PolicyParams)
+    # What gentle heating tells this zone now (radiator open, or turned down), or None. It
+    # stands in for the model target; a hand on the dial and open windows still win, and a
+    # warm-up for a rise ahead may start before the operating window, like HHO's pre-heat.
+    gentle_setpoint: float | None = None
     # Why the integration is stood down (the Evohome controller is in away or off), or None.
     passive_reason: str | None = None
 
@@ -417,7 +421,7 @@ def decide(inp: PolicyInputs) -> Decision:
         and inp.zone.next_switchpoint_at is not None
         and inp.zone.next_switchpoint_at > inp.now
     )
-    if not inp.within_time_window and not preheat_due:
+    if not inp.within_time_window and not preheat_due and inp.gentle_setpoint is None:
         return _release_or_none(State.OUTSIDE_WINDOW, "outside operating window", inp, m)
 
     # 2. Zone deliberately off (parked at the evohome floor): hands off, and never "manual".
@@ -529,6 +533,19 @@ def decide(inp: PolicyInputs) -> Decision:
                 would_write=_bound(target, p),
             )
         return _write(state, target, reason, inp, m)
+
+    # 4a. Gentle heating has this radiator.
+    if inp.gentle_setpoint is not None:
+        if inp.shadow_mode:
+            return Decision(
+                State.SHADOW,
+                Action.NONE,
+                None,
+                "gentle heating (shadow)",
+                m,
+                would_write=_bound(inp.gentle_setpoint, p),
+            )
+        return _write(State.ACTIVE, inp.gentle_setpoint, "gentle heating", inp, m)
 
     # 4b. HHO pre-heat: the planner says this room should be warming for the switchpoint
     # ahead. Manual hold and open windows (above) still win. The override is written like

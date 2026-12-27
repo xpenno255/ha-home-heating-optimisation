@@ -31,6 +31,7 @@ class HeatingCoordinator(DataUpdateCoordinator):
         self.scorecard = None
         self.survey = {"status": "not_configured", "rooms": {}, "bindings": {}, "warnings": []}
         self.config = effective_config(entry)
+        self.saved_config = effective_config(entry)  # the options as last taken over
         self.telemetry = Telemetry(hass, self.config.get("mqtt_sources", []))
         self.sources = watched_entities(self.config)
 

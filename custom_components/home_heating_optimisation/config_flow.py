@@ -50,6 +50,13 @@ from .control.configuration import (
     update_room,
     validate_control_rooms,
 )
+from .control.gentle_policy import DEFAULTS as GENTLE_DEFAULTS
+from .control.gentle_policy import ENTITY_FIELDS as GENTLE_FIELDS
+from .control.gentle_policy import LIMITS as GENTLE_LIMITS
+from .control.gentle_policy import ROOM_LISTS as GENTLE_ROOM_LISTS
+from .control.gentle_policy import SECTION as GENTLE_SECTION
+from .control.gentle_policy import gentle_config
+from .control.gentle_policy import validation_error as gentle_validation_error
 from .control.sensor_watch import RANGES as SENSOR_WATCH_RANGES
 from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
 from .control.sensor_watch import sensor_watch_config
@@ -175,6 +182,7 @@ KEPT_SECTIONS = (
     WARMUP_SECTION,
     PREHEAT_SECTION,
     DHW_BOILER_SECTION,
+    GENTLE_SECTION,
 )
 
 
@@ -417,6 +425,7 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
                 "preheat",
                 "away",
                 "dhw_boiler",
+                "gentle",
             ],
         )
 
@@ -1181,6 +1190,66 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
                 vol.Coerce(coerce), vol.Range(min=low, max=high)
             )
         return self.async_show_form(step_id="away", errors=errors, data_schema=vol.Schema(schema))
+
+    async def async_step_gentle(self, user_input=None):
+        """Gentle heating: which rooms lead it, and whether to watch what it would do."""
+        self.current = effective_config(self.config_entry)
+        old = gentle_config(self.current)
+        errors = {}
+        if user_input is not None:
+            values = {**GENTLE_DEFAULTS, **user_input}
+            error = gentle_validation_error(values)
+            if error is None and self.invalid_sources(values.get(k) for k in GENTLE_FIELDS):
+                error = "invalid_source"
+            if error:
+                errors["base"] = error
+            else:
+                return self.async_create_entry(
+                    title=NAME,
+                    data={
+                        **self.current,
+                        GENTLE_SECTION: gentle_config({GENTLE_SECTION: values}),
+                    },
+                )
+            old = {**old, **values}
+        rooms = {
+            room_id: (spec.get("config") or {}).get("name") or room_id
+            for room_id, spec in ((self.current.get("control") or {}).get("rooms") or {}).items()
+        }
+
+        def room_selector(multiple):
+            return selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[{"value": k, "label": v} for k, v in rooms.items()],
+                    multiple=multiple,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            )
+
+        schema = {
+            vol.Required("mode", default=old["mode"]): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=["off", "on"],
+                    translation_key="gentle_mode",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            optional("pump_entity", old): entity_selector(("binary_sensor",)),
+            optional("supply_entity", old): entity_selector(("sensor",)),
+            optional("cap_entity", old): entity_selector(("number",)),
+            optional("stored_cap_entity", old): entity_selector(("number",)),
+        }
+        for key in GENTLE_ROOM_LISTS:
+            chosen = [r for r in old[key] if r in rooms]
+            schema[vol.Optional(key, default=chosen)] = room_selector(True)
+        schema[optional("circulation_room", old)] = room_selector(False)
+        for key in ("night_from", "night_to"):
+            schema[vol.Required(key, default=old[key])] = selector.TimeSelector()
+        for key, (low, high) in GENTLE_LIMITS.items():
+            schema[vol.Required(key, default=old[key])] = vol.All(
+                vol.Coerce(float), vol.Range(min=low, max=high)
+            )
+        return self.async_show_form(step_id="gentle", errors=errors, data_schema=vol.Schema(schema))
 
     async def async_step_preheat(self, user_input=None):
         """Planned morning pre-heat from the optimum predictor; saved apart from control."""

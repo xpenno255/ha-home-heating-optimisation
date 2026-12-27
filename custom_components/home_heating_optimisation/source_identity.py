@@ -25,6 +25,8 @@ from .const import DOMAIN, SYSTEM_SOURCES
 from .control.away import SECTION as AWAY_SECTION
 from .control.boiler.dhw_policy import SECTION as DHW_BOILER_SECTION
 from .control.boiler.warmup_policy import SECTION as WARMUP_SECTION
+from .control.gentle_policy import ENTITY_FIELDS as GENTLE_FIELDS
+from .control.gentle_policy import SECTION as GENTLE_SECTION
 from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
 from .dhw.cutoff_policy import ENTITY_FIELDS as CUTOFF_FIELDS
 from .dhw.cutoff_policy import SECTION as CUTOFF_SECTION
@@ -109,6 +111,7 @@ SECTION_FIELDS = {
     PREHEAT_SECTION: (),
     WARMUP_SECTION: (),
     SENSOR_WATCH_SECTION: (),
+    GENTLE_SECTION: GENTLE_FIELDS,
 }
 
 
