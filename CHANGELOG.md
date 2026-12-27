@@ -2,6 +2,15 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.43.0 - gentle heating
+
+- **Gentle heating**, off by default: long burns at the boiler's lowest power and pauses in which the pump keeps warm water moving, so radiators stay evenly warm. After the night it warms up in one long, hot burn that keeps the boiler condensing and has eased off before the rooms are due, so the radiators are not hot when you get up. Its power and how far it eases off can be set. A main room still short at its scheduled time goes on warming gently for up to 2 hours. Turned on in the options, it has a mode of its own: *shadow* shows what it would do, *active* runs the boiler and the rooms. See [gentle heating](docs/gentle-heating.md).
+- **Warm-ups are learnt.** Each room learns how long it needs, and starts earlier when it is colder outside, and when more rooms are below their target. After the night it waits for the hot water to finish. The sensor shows what was expected and what it took.
+- **Hot water runs have the boiler to themselves.** Radiators are turned down for the run, at night and in cold rooms too, and come back after 75 minutes at the latest (2 hours for a high target). Rooms start again as soon as the boiler has finished, instead of waiting for the valve's late "off". Warm-ups are planned round how long the cylinder will really take.
+- **More power for hot water**, off by default: a higher power limit and flow temperature while the return is cool, easing off as it warms. The end of a run can have a warmer return, so it does not dawdle. The hotter flow target comes and goes with it at once, without the usual ten-minute wait between changes. A power limit stored in the boiler can be raised for the run; it is saved first and always put back, after a restart too.
+- Normal control still heats the cylinder and holds the night temperatures. It takes over by itself when a reading is missing, Evohome is away or off, or something goes wrong. After a fault gentle heating stays off, with a notification, until you choose Active again. A radiator valve that is not heard to open is judged by the water before it counts as shut.
+- With gentle heating off, nothing changes.
+
 ## 0.42.1 - no gap in heating between two rises close together
 
 - In the hour before a scheduled rise, a room was handed back to its schedule even when it was still too cold. It now keeps being heated until it is within 0.1 °C of its target, or until its next warm-up starts. A room already handed back is picked up again only when it is at least 0.3 °C short.
