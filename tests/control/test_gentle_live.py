@@ -141,6 +141,29 @@ async def test_deep_cold_that_cannot_be_saved_is_never_left_on(hass, live, monke
     assert not live.gentle.deep_cold and hass.states.get(DEEP).state == "off"
 
 
+@pytest.mark.parametrize("was_on", [False, True])
+@pytest.mark.parametrize("undo_works", [False, True])
+async def test_a_failed_turn_on_puts_the_old_choice_back(
+    hass, live, monkeypatch, was_on, undo_works
+):
+    settings, saved = live.controls.settings, []
+    if was_on:
+        await live.controls.set_gentle_deep_cold(True)
+
+    async def unsure(verify=()):
+        """The first write lands but cannot be read back."""
+        saved.append(settings.get("gentle_deep_cold"))
+        return len(saved) > 1 and undo_works
+
+    monkeypatch.setattr(settings, "async_save", unsure)
+    with pytest.raises(HomeAssistantError) as told:
+        await live.controls.set_gentle_deep_cold(True)
+    assert saved == [True, was_on]
+    assert live.gentle.deep_cold is was_on and settings.get("gentle_deep_cold") is was_on
+    assert f"stays {'on' if was_on else 'off'}" in str(told.value)
+    assert ("after a restart" in str(told.value)) is not undo_works
+
+
 async def test_a_lost_limit_is_sent_again_soon(hass, live):
     await live.burn()
     hass.states.async_set(CAP, 60, {"unit_of_measurement": "%"})

@@ -700,18 +700,27 @@ class Controls:
                 origin="user",
             )
 
+    async def _keep_deep_cold(self, allowed):
+        """Save the choice; True only when the file reads back with it."""
+        self.settings.set("gentle_deep_cold", allowed)
+        try:
+            return await self.settings.async_save(verify=("gentle_deep_cold",))
+        except Exception:  # noqa: BLE001 - the caller tells the user
+            return False
+
     async def set_gentle_deep_cold(self, allowed):
         """Whether gentle heating may go over its usual water and power in deep cold."""
         async with self.lock:
             previous = self.gentle.deep_cold
-            self.settings.set("gentle_deep_cold", allowed)
-            try:
-                kept = await self.settings.async_save(verify=("gentle_deep_cold",))
-            except Exception:  # noqa: BLE001 - said below
-                kept = False
+            kept = await self._keep_deep_cold(allowed)
             if allowed and not kept:
-                self.settings.set("gentle_deep_cold", previous)
-                raise HomeAssistantError("Deep cold stays off: it could not be saved")
+                # The file may hold either answer now, so the old one is written back.
+                undone = await self._keep_deep_cold(previous)
+                now = "on" if previous else "off"
+                problem = f"Deep cold stays {now}: the change could not be saved"
+                if not undone:
+                    problem += f", and after a restart it may not be {now}"
+                raise HomeAssistantError(problem)
             self.gentle.deep_cold = allowed
             self.gentle.tell()
             self.journal_event(
