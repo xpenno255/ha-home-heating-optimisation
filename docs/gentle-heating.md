@@ -17,7 +17,7 @@ its power limit (a number that lapses by itself, such as EMS-ESP's `selburnpow`)
 ## What it does
 
 - **Burn**: lowest power, until the water has warmed through a band. Radiators join until enough
-  is open for a long burn.
+  is open for a long burn. See also [Cold weather](#cold-weather).
 - **Pause**: a flow target far below the water puts out the flame; the pump keeps running.
 - **Warm-up after the night**: one long, hot burn that has eased off before the rooms are due. See
   [The warm-up from cold](#the-warm-up-from-cold).
@@ -56,6 +56,18 @@ never make the water hotter.
 
 These three apply at once, without a reload. On the sensor `warm_up_power` is `on` during the hot
 part, and afterwards says why it ended: `rooms_there` or `more_than_radiators_take`.
+
+## Cold weather
+
+When it is cold one burn can last all day, and lowest power may not hold the main rooms. So within a
+burn the water follows them. While one is 0.25 °C or more under its target (averaged over 5 minutes),
+the water gets 1 °C warmer every 5 minutes, to a level that depends on how short the room is and never
+over the usual highest. Once the flame has been on for 10 minutes the boiler may give up to 10 points more
+(41 % where the lowest is 31 %), only as much as the water needs. Lowest power is back once the room
+is within 0.2 °C on average, and the water cools a degree at a time once the rooms are over their targets.
+
+A main room counts only while its radiator is open. Rooms with an open window, or that HHO does not
+run at the moment, do not count.
 
 ## When a warm-up starts
 

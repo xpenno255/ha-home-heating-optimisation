@@ -2,6 +2,13 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.44.0 - gentle heating holds the rooms in cold weather
+
+- **Warmer water while a main room is short.** In cold weather one gentle burn can last all day, and the water temperature was only adjusted between burns. It now follows the main rooms' shortfall within a burn, a degree every 5 minutes, and comes down again once the rooms are over their targets.
+- **Quicker, measured extra power.** The boiler may still give up to 10 points over its lowest power, now once the flame has been on for 10 minutes instead of after half an hour or more for each step, and only as much as the water needs. The highest water temperature and power are the same as before.
+- A top-up no longer counts as a reason for more power, and nor does a main room whose radiator is closed.
+- Tested in simulation, not yet on a cold day in a real house. With gentle heating off, nothing changes.
+
 ## 0.43.0 - gentle heating
 
 - **Gentle heating**, off by default: long burns at the boiler's lowest power and pauses in which the pump keeps warm water moving, so radiators stay evenly warm. After the night it warms up in one long, hot burn that keeps the boiler condensing and has eased off before the rooms are due, so the radiators are not hot when you get up. Its power and how far it eases off can be set. A main room still short at its scheduled time goes on warming gently for up to 2 hours. Turned on in the options, it has a mode of its own: *shadow* shows what it would do, *active* runs the boiler and the rooms. See [gentle heating](docs/gentle-heating.md).
