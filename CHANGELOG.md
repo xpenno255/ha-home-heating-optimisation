@@ -5,7 +5,7 @@ Remaining commissioning and roadmap work is tracked in the [GitHub backlog index
 ## 0.44.0 - gentle heating holds the rooms in cold weather
 
 - **Warmer water while a main room is short.** In cold weather one gentle burn can last all day, and the water temperature was only adjusted between burns. It now follows the main rooms' shortfall within a burn, a degree every 5 minutes, and comes down again once the rooms are over their targets.
-- **Quicker, measured extra power.** The boiler may still give up to 10 points over its lowest power, now after 10 minutes instead of after half an hour or more for each step, and only as much as the water needs. The highest water temperature and power are the same as before.
+- **Quicker, measured extra power.** The boiler may still give up to 10 points over its lowest power, now once the flame has been on for 10 minutes instead of after half an hour or more for each step, and only as much as the water needs. The highest water temperature and power are the same as before.
 - A top-up no longer counts as a reason for more power, and nor does a main room whose radiator is closed.
 - Tested in simulation, not yet on a cold day in a real house. With gentle heating off, nothing changes.
 
