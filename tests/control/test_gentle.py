@@ -578,6 +578,28 @@ def test_the_extra_warmth_eases_off_as_the_room_recovers():
         assert step.state.phase == BURN and step.state.aim == aim
 
 
+def test_the_extra_warmth_ends_with_no_main_room_to_warm():
+    warm = holding(1.0, 200, cfg=DEEP)[-1].state
+    step = holding(None, 1, warm, start=100, cfg=DEEP)[0]
+    assert (step.state.aim, step.target, step.cap) == (44.0, 58.0, 31.0)
+
+
+@pytest.mark.parametrize("between", [IDLE, HOT_WATER])
+def test_a_burn_after_idling_or_hot_water_does_not_inherit_the_extra_warmth(between):
+    state = holding(1.0, 200, cfg=DEEP)[-1].state
+    nobody = replace(WANTED, wanted=False)
+    if between == IDLE:
+        state = gentle_step(state, LIT, nobody, minutes(101), DEEP).state
+        assert state.phase == PAUSE
+        state = gentle_step(state, RESTING, nobody, minutes(112), DEEP).state
+    else:
+        state = gentle_step(state, replace(LIT, hot_water=True), WANTED, minutes(101), DEEP).state
+        state = gentle_step(state, RESTING, WANTED, minutes(125), DEEP, water_done=True).state
+    assert state.phase == IDLE
+    step = gentle_step(state, RESTING, WANTED, minutes(126), DEEP)
+    assert (step.state.phase, step.state.aim, step.target) == (BURN, 44.0, 58.0)
+
+
 def test_switched_off_the_extra_warmth_ends_at_once():
     warm = holding(1.0, 200, cfg=DEEP)[-1].state
     steps = holding(1.0, 40, warm, start=100, cfg=replace(DEEP, deep_cold=False))

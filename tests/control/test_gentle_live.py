@@ -119,6 +119,28 @@ async def test_deep_cold_is_off_until_switched_on_and_is_remembered(hass, live):
     assert live.entry.runtime_data.controls.gentle.deep_cold
 
 
+async def test_deep_cold_that_cannot_be_saved_is_never_left_on(hass, live, monkeypatch):
+    async def lost(verify=()):
+        return False
+
+    def switch(service):
+        return hass.services.async_call("switch", service, {"entity_id": DEEP}, blocking=True)
+
+    settings = live.controls.settings
+    with monkeypatch.context() as broken:
+        broken.setattr(settings, "async_save", lost)
+        with pytest.raises(HomeAssistantError, match="stays off"):
+            await switch("turn_on")
+        assert not live.gentle.deep_cold and not settings.get("gentle_deep_cold")
+    await switch("turn_on")
+    assert live.gentle.deep_cold
+    with monkeypatch.context() as broken:
+        broken.setattr(settings, "async_save", lost)
+        with pytest.raises(HomeAssistantError, match="could not be saved"):
+            await switch("turn_off")
+    assert not live.gentle.deep_cold and hass.states.get(DEEP).state == "off"
+
+
 async def test_a_lost_limit_is_sent_again_soon(hass, live):
     await live.burn()
     hass.states.async_set(CAP, 60, {"unit_of_measurement": "%"})

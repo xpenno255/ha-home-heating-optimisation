@@ -277,7 +277,8 @@ def _hold(
     """An ordinary burn with the flame on, one look further: the water as warm as the main rooms'
     shortfall asks for, and no more power than brings it there."""
     if demand.behind is None:
-        return replace(state, power=cfg.power_min, behind=None, behind_at=None)
+        aim = min(state.aim, cfg.aim_max)  # what deep cold allowed was for a main room
+        return replace(state, aim=aim, power=cfg.power_min, behind=None, behind_at=None)
     behind = demand.behind
     if state.behind is not None and behind > 0 and behind > state.behind - cfg.hold_jump_k:
         share = max(0.0, min(1.0, (now - state.behind_at) / cfg.hold_average))
@@ -365,6 +366,8 @@ def gentle_step(
         fresh |= {"asked_at": None, "limit_at": None}
         fresh |= {"behind": None, "behind_at": None, "aimed_at": None, "power": cfg.power_min}
         new = replace(state, **fresh | changes)
+        if phase not in (BURN, PAUSE):  # the burn after a pause has ``_next_aim``
+            new = replace(new, aim=min(new.aim, cfg.aim_max))
         if phase != BURN:
             new = replace(new, warm=new.warm.off())
         return GentleStep(new, *asks(new), event)

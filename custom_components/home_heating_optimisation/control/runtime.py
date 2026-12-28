@@ -8,7 +8,7 @@ from datetime import timedelta
 from homeassistant.components import persistent_notification as pn
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -705,7 +705,13 @@ class Controls:
         async with self.lock:
             previous = self.gentle.deep_cold
             self.settings.set("gentle_deep_cold", allowed)
-            await self.settings.async_save()
+            try:
+                kept = await self.settings.async_save(verify=("gentle_deep_cold",))
+            except Exception:  # noqa: BLE001 - said below
+                kept = False
+            if allowed and not kept:
+                self.settings.set("gentle_deep_cold", previous)
+                raise HomeAssistantError("Deep cold stays off: it could not be saved")
             self.gentle.deep_cold = allowed
             self.gentle.tell()
             self.journal_event(
@@ -719,6 +725,10 @@ class Controls:
                 },
                 origin="user",
             )
+            if not kept:
+                raise HomeAssistantError(
+                    "Deep cold is off, but that could not be saved: a restart may turn it on again"
+                )
 
     def _clear_gentle_problem(self):
         ir.async_delete_issue(self.hass, DOMAIN, "gentle_heating_stopped")
