@@ -2,6 +2,11 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.45.0 - a switch for deep cold
+
+- **Gentle heating deep cold**, a switch that is off by default. On, it lets gentle heating go over its usual highest water temperature (by up to 3 °C) and power (50 % where the lowest is 31 %) while a main room is 0.5 °C or more short of its target, and back again as the room recovers. It works at once and is remembered after a restart. The gentle heating sensor shows whether it is `off`, `ready` or `in_use`. See [deep cold](docs/gentle-heating.md#deep-cold).
+- Tested in simulation, not yet in a real house. With the switch off, nothing changes.
+
 ## 0.44.0 - gentle heating holds the rooms in cold weather
 
 - **Warmer water while a main room is short.** In cold weather one gentle burn can last all day, and the water temperature was only adjusted between burns. It now follows the main rooms' shortfall within a burn, a degree every 5 minutes, and comes down again once the rooms are over their targets.

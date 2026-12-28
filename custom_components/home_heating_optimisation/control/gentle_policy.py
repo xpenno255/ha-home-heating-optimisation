@@ -151,14 +151,16 @@ def is_night(cfg, local) -> bool:
     return start <= now < end if start <= end else now >= start or now < end
 
 
-def house_config(cfg) -> HouseConfig:
+def house_config(cfg, deep_cold=False) -> HouseConfig:
     base = HouseConfig()
-    low = cfg["power_min"]
+    low, step = cfg["power_min"], base.boiler.power_step
     boiler = replace(
         base.boiler,
         aim_start=cfg["aim_start"],
         power_min=low,
-        power_max=max(low, min(100.0, low + 2 * base.boiler.power_step)),
+        power_max=max(low, min(100.0, low + 2 * step)),
+        deep_cold=deep_cold,
+        deep_power=min(100.0, (low + 4 * step) // step * step),
         warm=replace(
             base.boiler.warm,
             power=cfg["cold_power"],

@@ -78,6 +78,7 @@ class GentleWatch:
         self.aim = None  # where a restart takes the water temperature up again
         self.cold_at = None  # and the warm-up from cold, when it began
         self.mode = "shadow"
+        self.deep_cold = False  # whether deep cold may have warmer water and more power
         self.fault = None
         self.boiler = None
         self.stored = StoredLimit(
@@ -521,7 +522,7 @@ class GentleWatch:
 
     def _step(self, now):
         cfg = self.cfg
-        house = house_config(cfg)
+        house = house_config(cfg, self.deep_cold)
         active = self.mode == "active"
         self.reading = real = self._read(cfg, now)
         self.rooms = self._rooms(cfg, now)
@@ -796,11 +797,14 @@ class GentleWatch:
         due = self._published_at is None or now - self._published_at[0] >= PUBLISH_EVERY
         if due or key != self._published_at[1]:
             self._published_at = (now, key)
-            for listener in list(self._listeners):
-                try:
-                    listener()
-                except Exception:  # noqa: BLE001 - one listener must not stop the others
-                    _LOGGER.debug("Gentle heating listener failed", exc_info=True)
+            self.tell()
+
+    def tell(self):
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - one listener must not stop the others
+                _LOGGER.debug("Gentle heating listener failed", exc_info=True)
 
     # --- reporting ---------------------------------------------------------------------
 
@@ -873,6 +877,7 @@ class GentleWatch:
             "flow_target": self.plan.target,
             "power_limit": self.plan.cap,
             "aim": boiler.aim,
+            "deep_cold": self._deep_report(boiler, house_config(cfg).boiler),
             "warm_up_power": self._warm_report(boiler.warm),
             "cycle": boiler.cycle,
             "led_by": names.get(demand.lead),
@@ -897,6 +902,12 @@ class GentleWatch:
                 for r in self.rooms or ()
             },
         }
+
+    def _deep_report(self, boiler, cfg):
+        """Whether the warmer water for deep cold is allowed, and in use now."""
+        if not self.deep_cold:
+            return "off"
+        return "in_use" if boiler.aim > cfg.aim_max else "ready"
 
     @staticmethod
     def _warm_report(warm):

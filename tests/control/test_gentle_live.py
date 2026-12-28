@@ -23,6 +23,7 @@ from tests.control.test_runtime import controlled as controlled  # noqa: F401
 
 CAP, FLOW = "number.cap", "number.flow_setpoint"
 MODE = "select.home_heating_optimisation_gentle_heating_mode"
+DEEP = "switch.home_heating_optimisation_gentle_heating_deep_cold"
 
 
 @pytest.fixture
@@ -95,6 +96,72 @@ async def test_it_takes_the_boiler_and_the_room_and_keeps_both(hass, live):
         assert live.sent(CAP) == live.sent(FLOW) == []
     await live.look(flame=True, power=31.0)
     assert live.sent(CAP) == [31.0] and live.sent(FLOW) == [50.0]
+
+
+async def test_deep_cold_is_off_until_switched_on_and_is_remembered(hass, live):
+    sensor = "sensor.home_heating_optimisation_gentle_heating"
+    await live.burn()
+    assert hass.states.get(DEEP).state == "off"
+    assert live.gentle.report()["deep_cold"] == "off"
+    for service, state in (("turn_on", "ready"), ("turn_off", "off"), ("turn_on", "ready")):
+        await hass.services.async_call("switch", service, {"entity_id": DEEP}, blocking=True)
+        assert hass.states.get(DEEP).state == service.removeprefix("turn_")
+        await live.look(seconds=61, flame=True, power=31.0)
+        assert live.gentle.status == "burn"  # nothing begins afresh
+        assert hass.states.get(sensor).attributes["deep_cold"] == state
+    boiler_state = replace(live.gentle.state.boiler, aim=46.0)
+    live.gentle.state = replace(live.gentle.state, boiler=boiler_state)
+    assert live.gentle.report()["deep_cold"] == "in_use"
+    assert live.controls.settings.get("gentle_deep_cold") is True
+    await hass.config_entries.async_reload(live.entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(DEEP).state == "on"
+    assert live.entry.runtime_data.controls.gentle.deep_cold
+
+
+async def test_deep_cold_that_cannot_be_saved_is_never_left_on(hass, live, monkeypatch):
+    async def lost(verify=()):
+        return False
+
+    def switch(service):
+        return hass.services.async_call("switch", service, {"entity_id": DEEP}, blocking=True)
+
+    settings = live.controls.settings
+    with monkeypatch.context() as broken:
+        broken.setattr(settings, "async_save", lost)
+        with pytest.raises(HomeAssistantError, match="stays off"):
+            await switch("turn_on")
+        assert not live.gentle.deep_cold and not settings.get("gentle_deep_cold")
+    await switch("turn_on")
+    assert live.gentle.deep_cold
+    with monkeypatch.context() as broken:
+        broken.setattr(settings, "async_save", lost)
+        with pytest.raises(HomeAssistantError, match="could not be saved"):
+            await switch("turn_off")
+    assert not live.gentle.deep_cold and hass.states.get(DEEP).state == "off"
+
+
+@pytest.mark.parametrize("was_on", [False, True])
+@pytest.mark.parametrize("undo_works", [False, True])
+async def test_a_failed_turn_on_puts_the_old_choice_back(
+    hass, live, monkeypatch, was_on, undo_works
+):
+    settings, saved = live.controls.settings, []
+    if was_on:
+        await live.controls.set_gentle_deep_cold(True)
+
+    async def unsure(verify=()):
+        """The first write lands but cannot be read back."""
+        saved.append(settings.get("gentle_deep_cold"))
+        return len(saved) > 1 and undo_works
+
+    monkeypatch.setattr(settings, "async_save", unsure)
+    with pytest.raises(HomeAssistantError) as told:
+        await live.controls.set_gentle_deep_cold(True)
+    assert saved == [True, was_on]
+    assert live.gentle.deep_cold is was_on and settings.get("gentle_deep_cold") is was_on
+    assert f"stays {'on' if was_on else 'off'}" in str(told.value)
+    assert ("after a restart" in str(told.value)) is not undo_works
 
 
 async def test_a_lost_limit_is_sent_again_soon(hass, live):

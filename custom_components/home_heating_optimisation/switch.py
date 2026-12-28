@@ -1,7 +1,9 @@
 """Persistent module and room control switches."""
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.helpers.device_registry import DeviceInfo
 
+from .const import DOMAIN, NAME, VERSION
 from .control.entities import ControlEntity
 
 PARALLEL_UPDATES = 0
@@ -15,6 +17,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     c = entry.runtime_data.controls
     if c.boiler:
         async_add_entities([GlobalComfortSwitch(c, "boiler", "comfort_enabled")])
+        if c.gentle.cfg["mode"] != "off":
+            async_add_entities([GentleDeepCold(c)])
         async_add_entities(
             [
                 ControlSwitch(c, scope, key)
@@ -67,6 +71,44 @@ class GlobalComfortSwitch(ControlEntity, SwitchEntity):
             self.controls.hub.global_enabled = value
             await self.controls.refresh()
             self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs):
+        await self.change(True)
+
+    async def async_turn_off(self, **kwargs):
+        await self.change(False)
+
+
+class GentleDeepCold(SwitchEntity):
+    """Let gentle heating go over its usual water and power while a main room stays short."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_name = "Gentle heating deep cold"
+    _attr_icon = "mdi:snowflake-thermometer"
+
+    def __init__(self, controls):
+        self.controls = controls
+        self.entity_id = f"switch.{DOMAIN}_gentle_heating_deep_cold"
+        self._attr_unique_id = f"{controls.entry.entry_id}:control:gentle:deep_cold"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, controls.entry.entry_id)},
+            name=NAME,
+            sw_version=VERSION,
+            manufacturer=NAME,
+            model="Heating control and analytics",
+        )
+
+    async def async_added_to_hass(self):
+        # What was saved may be read only after this is added.
+        self.async_on_remove(self.controls.gentle.add_listener(self.async_write_ha_state))
+
+    @property
+    def is_on(self):
+        return self.controls.gentle.deep_cold
+
+    async def change(self, value):
+        await self.controls.set_gentle_deep_cold(value)
 
     async def async_turn_on(self, **kwargs):
         await self.change(True)

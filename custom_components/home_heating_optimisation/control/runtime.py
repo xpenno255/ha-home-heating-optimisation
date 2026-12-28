@@ -8,7 +8,7 @@ from datetime import timedelta
 from homeassistant.components import persistent_notification as pn
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -614,6 +614,8 @@ class Controls:
         )
         self.cycle_watch.start(self.config["boiler"]["config"])
         self.gentle.restore(self.settings.get("gentle_memory"))
+        self.gentle.deep_cold = self.settings.get("gentle_deep_cold") is True
+        self.gentle.tell()  # its switch may be there already
         self.gentle.stored.restore(self.settings.get(STORED_LIMIT))
         self.gentle.start()
         for c in self.rooms.values():
@@ -697,6 +699,45 @@ class Controls:
                 {"what": "gentle", "from": previous, "to": mode, "outcome": "applied"},
                 origin="user",
             )
+
+    async def _keep_deep_cold(self, allowed):
+        """Save the choice; True only when the file reads back with it."""
+        self.settings.set("gentle_deep_cold", allowed)
+        try:
+            return await self.settings.async_save(verify=("gentle_deep_cold",))
+        except Exception:  # noqa: BLE001 - the caller tells the user
+            return False
+
+    async def set_gentle_deep_cold(self, allowed):
+        """Whether gentle heating may go over its usual water and power in deep cold."""
+        async with self.lock:
+            previous = self.gentle.deep_cold
+            kept = await self._keep_deep_cold(allowed)
+            if allowed and not kept:
+                # The file may hold either answer now, so the old one is written back.
+                undone = await self._keep_deep_cold(previous)
+                now = "on" if previous else "off"
+                problem = f"Deep cold stays {now}: the change could not be saved"
+                if not undone:
+                    problem += f", and after a restart it may not be {now}"
+                raise HomeAssistantError(problem)
+            self.gentle.deep_cold = allowed
+            self.gentle.tell()
+            self.journal_event(
+                "mode_change",
+                "boiler",
+                {
+                    "what": "gentle_deep_cold",
+                    "from": "on" if previous else "off",
+                    "to": "on" if allowed else "off",
+                    "outcome": "applied",
+                },
+                origin="user",
+            )
+            if not kept:
+                raise HomeAssistantError(
+                    "Deep cold is off, but that could not be saved: a restart may turn it on again"
+                )
 
     def _clear_gentle_problem(self):
         ir.async_delete_issue(self.hass, DOMAIN, "gentle_heating_stopped")

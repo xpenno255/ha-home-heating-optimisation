@@ -69,6 +69,18 @@ is within 0.2 °C on average, and the water cools a degree at a time once the ro
 A main room counts only while its radiator is open. Rooms with an open window, or that HHO does not
 run at the moment, do not count.
 
+### Deep cold
+
+In very cold weather the usual highest water may not be enough. The switch **Gentle heating deep cold**
+(`switch.home_heating_optimisation_gentle_heating_deep_cold`), off by default, lets it go further
+while a main room is 0.5 °C or more under its target: up to 3 °C warmer water, and up to 50 % power
+where the lowest is 31 %. The usual limits are passed first, and it goes back to them as the room
+recovers. It works at once, without a restart, and is remembered. The radiators are hot for longer, so
+turn it on only when a main room stays short for hours. The boiler's stored power limit must allow the
+extra power.
+
+On the sensor `deep_cold` is `off`, `ready` (allowed, not needed now) or `in_use`.
+
 ## When a warm-up starts
 
 Each room learns how many minutes it needs for each degree, once for a start from cold and once for
