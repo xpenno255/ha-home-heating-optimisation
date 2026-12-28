@@ -411,11 +411,6 @@ def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
         )
     main = [k for k, r in known.items() if r.main and not r.window]
     lead = max(main, key=short) if main else None
-    rise = 0.0
-    if lead:
-        recent = [air for t, air, _ in state.history if now - t <= timedelta(minutes=25)]
-        first = recent[0].get(lead) if recent else None
-        rise = round(known[lead].air - first, 2) if first is not None else 0.0
     comfort = [k for k, r in known.items() if r.comfort and not r.window]
     rising = [k for k in state.warmups if k in known and not known[k].window]
     # Only main rooms raise the power and the water, each by the size of its radiator.
@@ -423,6 +418,11 @@ def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
     warming = [k for k in rising if k in main and known[k].target is not None]
     if cold_ends is not None and now > cold_ends:
         warming = [k for k in warming if state.warmups[k] <= cold_ends]
+    behind_by = [
+        round(state.targets[k] - known[k].air, 2)
+        for k in main
+        if k in state.opened and known[k].target is not None
+    ]
     size = sum(known[k].rated_kw for k in warming)
     # By the target itself: a top-up is no reason for more power.
     under = {k: max(0.0, round(state.targets[k] - known[k].air, 2)) for k in warming}
@@ -432,9 +432,8 @@ def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
         wanted=wanted,
         lead=lead,
         lead_short=short(lead) if lead else 0.0,
-        lead_rise=rise,
         recovering=any(short(k) >= 0.15 for k in {*main, *comfort, *rising}),
-        caught_up=all(short(k) < 0.15 for k in main),
+        behind=max(behind_by, default=None),
         warming=round(behind / size, 2) if size else 0.0,
         warming_lead=under[biggest] if warming else 0.0,
         warming_worst=max(under.values(), default=None),

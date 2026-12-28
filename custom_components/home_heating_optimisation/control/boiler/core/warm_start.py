@@ -92,7 +92,7 @@ class WarmStart:
         return replace(self, power=None, target=None, much_since=None, much_at=None)
 
 
-def _stepped(exact, last, step, low, high):
+def stepped(exact, last, step, low, high):
     """In steps, and not to and fro between two."""
     if exact <= low:
         return low
@@ -153,7 +153,7 @@ def warm_step(
     exact = min(exact, least + cfg.power_per_return_k * max(0.0, cfg.return_max - reading.ret))
     most = max(least, cfg.power)
     exact = max(least, min(most, exact))
-    power = _stepped(exact, warm.power, cfg.power_step, least, most)
+    power = stepped(exact, warm.power, cfg.power_step, least, most)
     # Well over the water, or the flame would stop; and with the flame out as high as may be, so
     # that it soon lights again.
     wanted = max(reading.flow + cfg.over_water_k, ceiling + exact / 9 + 2)

@@ -47,7 +47,7 @@ EVENING = {
 LIT = GentleReading(True, True, True, True, False, 44.0, 42.0, 34.0, 31.0)
 RESTING = replace(LIT, flame=False, power=0.0, flow=33.0, supply=33.0, ret=32.0)
 LIT_COLD = replace(LIT, flow=34.0, supply=33.0, ret=26.0)
-WANTED = GentleDemand(True, "living", 0.3, 0.1, False, False)
+WANTED = GentleDemand(True, "living", 0.3)
 
 
 def everyone(short):
@@ -65,7 +65,8 @@ def test_a_mild_morning_is_long_burns_and_circulating_pauses():
     paused = [row for row in house.trace if row[1] == PAUSE]
     assert all(pump for _, _, _, pump, _, _ in paused)
     assert max(flow for *_, flow, _ in house.trace) < 58
-    assert {cap for *_, cap in house.trace} == {31.0}
+    caps = [cap for *_, cap in house.trace]
+    assert max(caps) <= 35.0 and caps.count(31.0) > 0.9 * len(caps)
 
 
 def test_a_warm_house_is_left_alone_but_keeps_circulating():
@@ -107,7 +108,9 @@ def test_the_evening_warm_up_hot_water_and_night_drop():
     house.run(6.75)
     assert house.fault is None
     assert house.saw("hot_water_wanted") and house.saw("hot_water_finished")
-    assert {cap for *_, cap in house.trace} == {31.0, None}
+    caps = [cap for *_, cap in house.trace if cap is not None]
+    assert max(caps) <= 41.0 and caps.count(31.0) > 0.8 * len(caps)
+    assert None in [cap for *_, cap in house.trace]  # hot water is not gentle heating's
     late = [row for row in house.trace if row[0] / 3600 + 13 >= 22.2]
     assert not any(flame for _, _, flame, *_ in late)
     assert not house.rooms.opened and not house.told
@@ -252,7 +255,7 @@ def test_a_short_comfort_room_shortens_the_pause_but_leaves_the_water_alone():
     rooms = [living(air=20.0), office(air=18.2)]
     demand = rooms_step(GentleRoomsState(), rooms, PAUSE, DAY).demand
     assert demand.wanted and demand.recovering
-    assert (demand.lead, demand.lead_short, demand.caught_up) == ("living", 0.0, True)
+    assert (demand.lead, demand.lead_short, demand.behind) == ("living", 0.0, None)
     paused = replace(initial_state(DAY), phase=PAUSE, circulation_proven=True)
     step = gentle_step(paused, RESTING, demand, minutes(7))  # 32.5: under the aim, over 30
     assert (step.state.phase, step.state.aim, step.cap) == (BURN, 35.0, 31.0)
@@ -468,16 +471,121 @@ def test_a_pause_relights_sooner_while_a_main_room_is_recovering():
     assert gentle_step(paused, RESTING, recovering, early).state.phase == PAUSE
 
 
-@pytest.mark.parametrize(
-    "short,rise,recovering,aim",
-    [(0.3, 0.0, True, 36), (0.3, 0.1, True, 36), (0.0, 0.0, True, 35), (-0.1, 0.0, True, 34)],
-)
-def test_the_aim_moves_one_step_a_cycle(short, rise, recovering, aim):
+@pytest.mark.parametrize("short,aim", [(0.3, 36), (0.0, 35), (-0.1, 34)])
+def test_the_aim_moves_one_step_a_cycle(short, aim):
     paused = replace(initial_state(DAY), phase=PAUSE, circulation_proven=True)
-    demand = GentleDemand(True, "living", short, rise, recovering, False)
+    demand = GentleDemand(True, "living", short, True)
     cold = replace(RESTING, supply=30.0, ret=29.0)
     step = gentle_step(paused, cold, demand, DAY + timedelta(minutes=7))
     assert step.state.phase == BURN and step.state.aim == aim
+
+
+def holding(behind, looks, state=None, every=30, reading=LIT, start=0):
+    """One long burn, with a main room this far under its target (or a function of the minute)."""
+    state = state or burning(0)[0]
+    steps = []
+    for look in range(looks):
+        minute = start + look * every / 60
+        short = behind(minute) if callable(behind) else behind
+        demand = replace(WANTED, behind=short, lead_short=short or 0.0)
+        steps.append(gentle_step(state, reading, demand, DAY + timedelta(minutes=minute)))
+        state = steps[-1].state
+    assert not any(s.fault for s in steps)
+    return steps
+
+
+def test_in_a_burn_that_does_not_end_the_water_and_power_follow_the_shortfall():
+    steps = holding(1.0, 140)
+    aims = [s.state.aim for s in steps]
+    assert aims[0] == 35.0 and aims[-1] == 44.0  # its highest, a degree every five minutes
+    assert all(0 <= b - a <= 1 for a, b in zip(aims, aims[1:], strict=False))
+    assert (aims.index(36.0), aims.index(37.0)) == (10, 20)
+    caps = [s.cap for s in steps]
+    assert set(caps[:20]) == {31.0} and caps[20] > 31.0  # ten minutes at the least power first
+    assert max(caps) == 41.0
+    assert [s.event for s in steps if s.event] == ["power_raised"]
+
+
+def test_the_water_is_no_warmer_than_a_small_shortfall_asks_for():
+    steps = holding(0.3, 140, reading=replace(LIT, supply=42.6, ret=37.0))  # 39.8 on average
+    assert steps[-1].state.aim == 37.0 and steps[-1].cap == 35.0
+
+
+def test_a_shortfall_at_the_threshold_counts_and_one_under_it_does_not():
+    assert holding(0.25, 20)[-1].state.aim == 36.0
+    assert holding(0.24, 140)[-1].state.aim == 35.0
+
+
+def test_one_odd_reading_moves_nothing():
+    steps = holding(lambda minute: 0.3 if minute == 6 else 0.1, 60)
+    assert {s.state.aim for s in steps} == {35.0} and {s.cap for s in steps} == {31.0}
+
+
+def test_the_power_goes_back_at_once_and_the_water_step_by_step_once_the_rooms_are_warm():
+    warm = holding(1.0, 100)[-1].state
+    steps = holding(0.0, 40, warm, start=50)
+    assert steps[0].cap == 31.0 and steps[0].event == "power_lowered"
+    assert steps[-1].state.aim == warm.aim  # on target: the water that holds it is right
+    over = holding(-0.2, 140, steps[-1].state, start=70)
+    assert over[9].state.aim > 35.0 and over[-1].state.aim == 35.0  # and no lower in a burn
+
+
+@pytest.mark.parametrize("behind", [None, 0.1])
+def test_without_a_main_room_in_need_the_least_power_is_enough(behind):
+    warm = holding(1.0, 100)[-1].state
+    after = holding(behind, 30, warm, start=50)
+    assert after[-1].cap == 31.0 and after[-1].state.aim == warm.aim
+
+
+def test_water_that_is_warm_enough_needs_no_more_power():
+    hot = replace(LIT, supply=45.0, ret=38.0)  # 41.5 on average
+    assert {s.cap for s in holding(0.3, 60, burning(0, aim=37.0)[0], reading=hot)} == {31.0}
+
+
+def test_a_new_burn_forgets_the_average_of_the_last():
+    state = holding(1.0, 40)[-1].state
+    state = gentle_step(state, LIT, replace(WANTED, wanted=False), minutes(20)).state
+    assert state.phase == PAUSE and (state.behind, state.aimed_at) == (None, None)
+    assert state.power == 31.0
+
+
+def test_a_warm_up_starts_from_the_least_power_whatever_the_burn_before_it_had():
+    state = replace(holding(1.0, 60)[-1].state, cold_at=DAY)
+    assert state.power == 41.0
+    late = replace(LIT, supply=62.0, ret=53.0)
+    step = gentle_step(state, late, warming(1.0), minutes(31))
+    assert step.state.warm.on and step.cap < 41.0
+
+
+def test_readings_lost_in_a_warm_up_do_not_bring_back_the_power_of_the_burn_before_it():
+    state = replace(holding(1.0, 60)[-1].state, cold_at=DAY)
+    late = replace(LIT, supply=62.0, ret=53.0)
+    step = gentle_step(state, late, warming(1.0), minutes(31))
+    assert state.power == 41.0 and step.state.warm.on and step.cap == 31.0
+    step = gentle_step(step.state, replace(late, ret=None), WANTED, minutes(31.2))
+    assert not step.state.warm.on and step.cap == 31.0
+
+
+def test_another_rooms_small_shortfall_does_not_inherit_the_large_one():
+    """The room that was a kelvin short was aired, or set by hand, or its target came down."""
+    warm = holding(1.0, 60)[-1].state
+    steps = holding(0.1, 20, warm, start=30)
+    assert {s.cap for s in steps} == {31.0} and {s.state.aim for s in steps} == {warm.aim}
+
+
+def test_only_a_main_room_that_is_being_heated_counts_and_by_its_target():
+    def behind(room, state=None):
+        return rooms_step(state or GentleRoomsState(), [room], BURN, DAY).demand.behind
+
+    assert behind(living(air=19.4)) == 0.6
+    assert behind(living(air=19.4, window=True)) is None
+    assert behind(living(air=19.4, controllable=False)) is None
+    assert behind(office(air=18.0)) is None
+    # A top-up keeps it open over its target, and asks for no warmer water.
+    state = rooms_step(GentleRoomsState(), [living(air=19.4)], IDLE, DAY).state
+    state = rooms_step(state, [living(air=20.4)], BURN, minutes(5), warm_water=True).state
+    step = rooms_step(state, [living(air=20.1)], IDLE, minutes(30))
+    assert step.state.levels["living"] > 20.1 and step.demand.behind < 0
 
 
 def warming(short, **changes):
