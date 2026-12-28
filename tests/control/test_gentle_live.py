@@ -23,6 +23,7 @@ from tests.control.test_runtime import controlled as controlled  # noqa: F401
 
 CAP, FLOW = "number.cap", "number.flow_setpoint"
 MODE = "select.home_heating_optimisation_gentle_heating_mode"
+DEEP = "switch.home_heating_optimisation_gentle_heating_deep_cold"
 
 
 @pytest.fixture
@@ -95,6 +96,27 @@ async def test_it_takes_the_boiler_and_the_room_and_keeps_both(hass, live):
         assert live.sent(CAP) == live.sent(FLOW) == []
     await live.look(flame=True, power=31.0)
     assert live.sent(CAP) == [31.0] and live.sent(FLOW) == [50.0]
+
+
+async def test_deep_cold_is_off_until_switched_on_and_is_remembered(hass, live):
+    sensor = "sensor.home_heating_optimisation_gentle_heating"
+    await live.burn()
+    assert hass.states.get(DEEP).state == "off"
+    assert live.gentle.report()["deep_cold"] == "off"
+    for service, state in (("turn_on", "ready"), ("turn_off", "off"), ("turn_on", "ready")):
+        await hass.services.async_call("switch", service, {"entity_id": DEEP}, blocking=True)
+        assert hass.states.get(DEEP).state == service.removeprefix("turn_")
+        await live.look(seconds=61, flame=True, power=31.0)
+        assert live.gentle.status == "burn"  # nothing begins afresh
+        assert hass.states.get(sensor).attributes["deep_cold"] == state
+    boiler_state = replace(live.gentle.state.boiler, aim=46.0)
+    live.gentle.state = replace(live.gentle.state, boiler=boiler_state)
+    assert live.gentle.report()["deep_cold"] == "in_use"
+    assert live.controls.settings.get("gentle_deep_cold") is True
+    await hass.config_entries.async_reload(live.entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(DEEP).state == "on"
+    assert live.entry.runtime_data.controls.gentle.deep_cold
 
 
 async def test_a_lost_limit_is_sent_again_soon(hass, live):

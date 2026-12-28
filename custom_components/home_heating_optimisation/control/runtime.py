@@ -614,6 +614,8 @@ class Controls:
         )
         self.cycle_watch.start(self.config["boiler"]["config"])
         self.gentle.restore(self.settings.get("gentle_memory"))
+        self.gentle.deep_cold = self.settings.get("gentle_deep_cold") is True
+        self.gentle.tell()  # its switch may be there already
         self.gentle.stored.restore(self.settings.get(STORED_LIMIT))
         self.gentle.start()
         for c in self.rooms.values():
@@ -695,6 +697,26 @@ class Controls:
                 "mode_change",
                 "boiler",
                 {"what": "gentle", "from": previous, "to": mode, "outcome": "applied"},
+                origin="user",
+            )
+
+    async def set_gentle_deep_cold(self, allowed):
+        """Whether gentle heating may go over its usual water and power in deep cold."""
+        async with self.lock:
+            previous = self.gentle.deep_cold
+            self.settings.set("gentle_deep_cold", allowed)
+            await self.settings.async_save()
+            self.gentle.deep_cold = allowed
+            self.gentle.tell()
+            self.journal_event(
+                "mode_change",
+                "boiler",
+                {
+                    "what": "gentle_deep_cold",
+                    "from": "on" if previous else "off",
+                    "to": "on" if allowed else "off",
+                    "outcome": "applied",
+                },
                 origin="user",
             )
 

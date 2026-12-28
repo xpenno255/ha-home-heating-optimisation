@@ -75,6 +75,12 @@ class GentleConfig:
     hold_power_after: timedelta = timedelta(minutes=10)  # of flame at the least power
     hold_over_k: float = 4.0  # the power is what brings the water this far over the aim...
     hold_power_per_k: float = 5.0  # ...and this much for each degree that it is under it
+    # Deep cold, if the user allows it: a main room this short of its target may have warmer water
+    # and more power than the usual highest. They go back as it recovers.
+    deep_cold: bool = False
+    deep_from_k: float = 0.5
+    deep_aim: float = 47.0
+    deep_power: float = 50.0
     min_burn: timedelta = timedelta(minutes=4)
     min_pause: timedelta = timedelta(minutes=6)
     first_pause: timedelta = timedelta(minutes=10)  # until circulation has been seen to last
@@ -189,7 +195,8 @@ def initial_state(now: datetime, cfg: GentleConfig = GentleConfig()) -> GentleSt
 
 def fire_target(aim: float, cfg: GentleConfig) -> float:
     """Only as hot as the band needs: its upper edge and the boiler's own margin."""
-    return min(cfg.fire_max, float(round(aim + cfg.fire_over_k)))
+    highest = cfg.fire_max + max(0.0, aim - cfg.aim_max)
+    return min(highest, float(round(aim + cfg.fire_over_k)))
 
 
 def rested(state: GentleState, now: datetime, cfg: GentleConfig = GentleConfig()) -> bool:
@@ -248,7 +255,15 @@ def _next_aim(state: GentleState, demand: GentleDemand, cfg: GentleConfig) -> fl
         move = cfg.aim_step
     elif demand.lead and demand.lead_short <= -0.1:
         move = -cfg.aim_step
-    return max(cfg.aim_min, min(cfg.aim_max, state.aim + move))
+    highest = max(cfg.aim_max, _warmest(demand.behind or 0.0, cfg))
+    return max(cfg.aim_min, min(highest, state.aim + move))
+
+
+def _warmest(behind: float, cfg: GentleConfig) -> float:
+    """The aim that this shortfall asks for at the most."""
+    highest = cfg.deep_aim if cfg.deep_cold and behind >= cfg.deep_from_k else cfg.aim_max
+    asked = cfg.aim_start + round(cfg.hold_aim_per_k * (behind - cfg.hold_power_k))
+    return min(highest, asked)
 
 
 def _hold(
@@ -269,9 +284,11 @@ def _hold(
         behind = state.behind + (behind - state.behind) * share
     aim, aimed_at = state.aim, state.aimed_at or now  # a new burn has just had its step
     if now - aimed_at >= cfg.hold_every:
-        if behind >= cfg.hold_from_k:
-            top = cfg.aim_start + round(cfg.hold_aim_per_k * (behind - cfg.hold_power_k))
-            aim = max(aim, min(cfg.aim_max, top, aim + cfg.aim_step))
+        warmest = _warmest(behind, cfg)
+        if aim > cfg.aim_max and warmest <= aim - cfg.aim_step:
+            aim = max(cfg.aim_max, aim - cfg.aim_step)
+        elif behind >= cfg.hold_from_k:
+            aim = max(aim, min(warmest, aim + cfg.aim_step))
         elif behind < -cfg.hold_over_target_k:
             aim = min(aim, max(cfg.aim_start, aim - cfg.aim_step))
         if aim != state.aim:
@@ -279,7 +296,8 @@ def _hold(
     power = cfg.power_min
     if behind >= cfg.hold_power_k and now - lit_at >= cfg.hold_power_after:
         exact = power + cfg.hold_power_per_k * (aim + cfg.hold_over_k - reading.mean)
-        power = stepped(exact, state.power, cfg.power_step, power, cfg.power_max)
+        most = cfg.deep_power if aim > cfg.aim_max else cfg.power_max
+        power = stepped(exact, state.power, cfg.power_step, power, most)
     return replace(state, aim=aim, power=power, behind=behind, behind_at=now, aimed_at=aimed_at)
 
 
@@ -318,6 +336,8 @@ def gentle_step(
         state = replace(state, valve_taken=taken, call_heard=heard)
     call = reading.call  # as heard
     reading = with_valve(state, reading)
+    if state.aim > cfg.aim_max and not cfg.deep_cold:  # no longer allowed
+        state = replace(state, aim=cfg.aim_max, power=min(state.power, cfg.power_max))
     timers = dict(state.timers)
     aim, power = state.aim, state.power
 

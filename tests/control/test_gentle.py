@@ -480,7 +480,7 @@ def test_the_aim_moves_one_step_a_cycle(short, aim):
     assert step.state.phase == BURN and step.state.aim == aim
 
 
-def holding(behind, looks, state=None, every=30, reading=LIT, start=0):
+def holding(behind, looks, state=None, every=30, reading=LIT, start=0, cfg=GentleConfig()):
     """One long burn, with a main room this far under its target (or a function of the minute)."""
     state = state or burning(0)[0]
     steps = []
@@ -488,7 +488,7 @@ def holding(behind, looks, state=None, every=30, reading=LIT, start=0):
         minute = start + look * every / 60
         short = behind(minute) if callable(behind) else behind
         demand = replace(WANTED, behind=short, lead_short=short or 0.0)
-        steps.append(gentle_step(state, reading, demand, DAY + timedelta(minutes=minute)))
+        steps.append(gentle_step(state, reading, demand, DAY + timedelta(minutes=minute), cfg))
         state = steps[-1].state
     assert not any(s.fault for s in steps)
     return steps
@@ -540,6 +540,49 @@ def test_without_a_main_room_in_need_the_least_power_is_enough(behind):
 def test_water_that_is_warm_enough_needs_no_more_power():
     hot = replace(LIT, supply=45.0, ret=38.0)  # 41.5 on average
     assert {s.cap for s in holding(0.3, 60, burning(0, aim=37.0)[0], reading=hot)} == {31.0}
+
+
+DEEP = GentleConfig(aim_start=38.0, deep_cold=True)
+
+
+def test_in_deep_cold_the_water_may_go_over_its_usual_highest_if_allowed():
+    usual = holding(1.0, 200, cfg=replace(DEEP, deep_cold=False))
+    assert (max(s.state.aim for s in usual), max(s.cap for s in usual)) == (44.0, 41.0)
+    assert max(s.target for s in usual) == 58.0
+    steps = holding(1.0, 200, cfg=DEEP)
+    assert (steps[-1].state.aim, steps[-1].cap, steps[-1].target) == (47.0, 50.0, 61.0)
+    # The extra power comes only with the extra water, and the usual limits are passed first.
+    assert all(s.cap <= 41.0 for s in steps if s.state.aim <= 44.0)
+
+
+def test_a_smaller_shortfall_gets_nothing_extra_in_deep_cold():
+    start = burning(0, aim=44.0)[0]
+    steps = holding(0.45, 200, start, cfg=replace(DEEP, aim_start=44.0))
+    assert steps[-1].state.aim == 44.0 and max(s.cap for s in steps) <= 41.0
+
+
+def test_the_extra_warmth_eases_off_as_the_room_recovers():
+    warm = holding(1.0, 200, cfg=DEEP)[-1].state
+    steps = holding(0.3, 80, warm, start=100, cfg=DEEP)
+    aims = [s.state.aim for s in steps]
+    assert aims[0] == 46.0 and aims[-1] == 44.0  # a degree every five minutes
+    assert aims.index(45.0) == 10
+    assert all(0 <= a - b <= 1 for a, b in zip(aims, aims[1:], strict=False))
+    assert steps[-1].cap <= 41.0
+    # Nor does a new burn begin with it, unless the room is still that short.
+    paused = replace(warm, phase=PAUSE, circulation_proven=True)
+    cold = replace(RESTING, supply=30.0, ret=29.0)
+    for behind, aim in ((0.3, 44.0), (1.0, 47.0), (None, 44.0)):
+        demand = replace(WANTED, behind=behind, recovering=True)
+        step = gentle_step(paused, cold, demand, minutes(110), DEEP)
+        assert step.state.phase == BURN and step.state.aim == aim
+
+
+def test_switched_off_the_extra_warmth_ends_at_once():
+    warm = holding(1.0, 200, cfg=DEEP)[-1].state
+    steps = holding(1.0, 40, warm, start=100, cfg=replace(DEEP, deep_cold=False))
+    assert {(s.state.aim, s.target) for s in steps} == {(44.0, 58.0)}
+    assert max(s.cap for s in steps) <= 41.0
 
 
 def test_a_new_burn_forgets_the_average_of_the_last():
