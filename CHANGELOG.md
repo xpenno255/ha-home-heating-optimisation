@@ -2,6 +2,15 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.45.1 - no more very short burns
+
+Gentle heating sometimes lit the boiler for a minute or less: about 1 burn in 25 in a real house. Three causes, all fixed.
+
+- **The flame waits for the radiators.** Valves open a minute or two after they are told to, and the boiler lights within seconds. A burn now holds the flame back until half of the opened radiators read open, for four minutes at the most. The sensor shows `waiting_for_radiators`.
+- **Hot water left standing in the pipes**, after a cylinder run for instance, is given time to go first. Lit into it, the boiler stopped at once and then kept itself off for minutes. The least length of a burn now counts from the flame, not from the decision to light it.
+- **At a scheduled rise** the rooms' new targets arrive some seconds after the time itself. In between, every warm room was shut for ten minutes, just as a burn began.
+- With gentle heating off, nothing changes.
+
 ## 0.45.0 - a switch for deep cold
 
 - **Gentle heating deep cold**, a switch that is off by default. On, it lets gentle heating go over its usual highest water temperature (by up to 3 °C) and power (50 % where the lowest is 31 %) while a main room is 0.5 °C or more short of its target, and back again as the room recovers. It works at once and is remembered after a restart. The gentle heating sensor shows whether it is `off`, `ready` or `in_use`. See [deep cold](docs/gentle-heating.md#deep-cold).

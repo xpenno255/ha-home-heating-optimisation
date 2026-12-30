@@ -877,6 +877,7 @@ class GentleWatch:
             "flow_target": self.plan.target,
             "power_limit": self.plan.cap,
             "aim": boiler.aim,
+            "waiting_for_radiators": boiler.phase == BURN and not boiler.ready,
             "deep_cold": self._deep_report(boiler, house_config(cfg).boiler),
             "warm_up_power": self._warm_report(boiler.warm),
             "cycle": boiler.cycle,

@@ -13,7 +13,7 @@ Pure functions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from .boiler.core.gentle import (
@@ -33,6 +33,7 @@ from .gentle_rooms import (
     GentleRoom,
     GentleRoomConfig,
     GentleRoomsState,
+    flowing,
     join_burn,
     radiators_shut,
     rooms_step,
@@ -150,6 +151,8 @@ def house_step(
     if looked is None or now - looked >= ROOMS_EVERY or may_heat != state.may_heat:
         look(state.boiler.phase)
     done = water is not None and water.over_at is not None and water.done
+    # The valves are looked at every time, not once a minute: a burn waits for them.
+    demand = replace(demand, flowing=flowing(house, rooms))
     step = gentle_step(state.boiler, reading, demand, now, cfg.boiler, water_done=done)
     if step.event:
         events.append(("boiler", step.event))
