@@ -389,11 +389,14 @@ def radiators_shut(state: GentleRoomsState, rooms: list[GentleRoom], valve: bool
 
 
 def flowing(state: GentleRoomsState, rooms: list[GentleRoom]) -> bool | None:
-    """Whether any radiator's valve reads open; None: not known of one that was told to open."""
-    if any(r.valve is not None and r.valve >= WELL_OPEN for r in rooms):
+    """Whether a radiator that was told to open reads open; None: not known, or none was told.
+
+    One that is still open but about to shut does not count.
+    """
+    valves = [r.valve for r in rooms if r.room_id in state.opened]
+    if any(v is not None and v >= WELL_OPEN for v in valves):
         return True
-    silent = any(r.valve is None for r in rooms if r.room_id in state.opened)
-    return False if state.opened and not silent else None
+    return False if valves and None not in valves else None
 
 
 def _calling(room) -> bool:

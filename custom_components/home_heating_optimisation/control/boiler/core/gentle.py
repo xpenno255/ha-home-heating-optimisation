@@ -165,6 +165,7 @@ class GentleState:
     pause_index: int = 0
     lit_at: datetime | None = None  # when the present burn's flame came on
     ready: bool = False  # something can take this burn's heat: it may light
+    called: bool = False  # the call was heard on since this burn began, or its flame last stopped
     circulation_proven: bool = False
     short_burns: int = 0
     cycle: int = 0
@@ -393,6 +394,7 @@ def gentle_step(
 
     def go(phase: str, event: str, **changes) -> GentleStep:
         fresh = {"phase": phase, "since": now, "timers": {}, "lit_at": None, "ready": False}
+        fresh |= {"called": False}
         fresh |= {"asked_at": None, "limit_at": None}
         fresh |= {"behind": None, "behind_at": None, "aimed_at": None, "power": cfg.power_min}
         new = replace(state, **fresh | changes)
@@ -486,12 +488,15 @@ def gentle_step(
 
     if state.phase == BURN:
         lit_at = state.lit_at or (now if flame else None)
+        state = replace(state, called=state.called or bool(call))
         if lit_at and not flame:
-            # With the water at its target the boiler stopped itself, whatever is heard of the call.
-            if not reading.call and reading.flow < asked - cfg.valve_under_k:
+            if state.called and not reading.call:
                 # Evohome's own on-off cycle ended a call that began before the rooms were
                 # opened. It comes back for them, and the burn goes on; NO_CALL if it does not.
-                return stay("call_lost", lit_at=None, lost_calls=state.lost_calls + 1)
+                lost = state.lost_calls + 1
+                return stay("call_lost", lit_at=None, lost_calls=lost, called=False)
+            # A call that was never heard cannot be said to have ended: short flames count then
+            # too, or the boiler could go on and off behind a shut valve without anyone knowing.
             short = state.short_burns + 1 if now - lit_at < cfg.min_burn else 0
             if warm and short >= cfg.warm.stops_most:
                 # The radiators take less than it gives: ordinary burns and pauses from here.
