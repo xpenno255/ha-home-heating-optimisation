@@ -203,7 +203,10 @@ def _level(room, state, plan, history, now, cfg, heating_allowed=True):
     if rise_at and _recovered(room, state, rise_at, now, cfg, heating_allowed):
         rise_at = None
     coming = _coming(room) if plan else None
-    if coming is not None and room.next_at > now:
+    # A room is looked at once a minute, so for some seconds after its rise it still has the
+    # target from before it. Taken for a target that came down, that would shut its radiator.
+    behind = coming is not None and rise_at == room.next_at and now < rise_at + cfg.warmup_grace
+    if coming is not None and (room.next_at > now or behind):
         begun = rise_at is not None and abs(rise_at - room.next_at) < timedelta(minutes=10)
         if begun or now >= plan.start_at:
             target, rise_at = coming, room.next_at
@@ -383,6 +386,17 @@ def radiators_shut(state: GentleRoomsState, rooms: list[GentleRoom], valve: bool
     return valve is False or (
         bool(rooms) and all(r.valve is not None and r.valve <= SHUT for r in rooms)
     )
+
+
+def flowing(state: GentleRoomsState, rooms: list[GentleRoom]) -> bool | None:
+    """Whether a radiator that was told to open reads open; None: not known, or none was told.
+
+    One that is still open but about to shut does not count.
+    """
+    valves = [r.valve for r in rooms if r.room_id in state.opened]
+    if any(v is not None and v >= WELL_OPEN for v in valves):
+        return True
+    return False if valves and None not in valves else None
 
 
 def _calling(room) -> bool:

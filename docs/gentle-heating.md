@@ -18,6 +18,8 @@ its power limit (a number that lapses by itself, such as EMS-ESP's `selburnpow`)
 
 - **Burn**: lowest power, until the water has warmed through a band. Radiators join until enough
   is open for a long burn. See also [Cold weather](#cold-weather).
+  The flame waits, for five minutes at the most, until a radiator reads open and any hot water left
+  standing in the pipes has gone: lit sooner, the boiler stops within a minute.
 - **Pause**: a flow target far below the water puts out the flame; the pump keeps running.
 - **Warm-up after the night**: one long, hot burn that has eased off before the rooms are due. See
   [The warm-up from cold](#the-warm-up-from-cold).
@@ -209,7 +211,8 @@ night hours.
 | `fault` | It has just stopped itself: see `last_fault` |
 
 Its attributes give the flow target and power limit, what each room is told and, under `observed`,
-what the heating is doing. Changes of phase, commands and faults are kept in the
+what the heating is doing. `waiting_for_radiators` is true while a burn has begun but its flame is
+held back until a radiator is open. Changes of phase, commands and faults are kept in the
 [journal](intervention-journal.md) as `gentle`.
 
 In shadow the temperatures are real, but the boiler is imagined to obey. It shows **when** gentle
