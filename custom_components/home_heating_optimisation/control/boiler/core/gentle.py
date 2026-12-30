@@ -85,11 +85,12 @@ class GentleConfig:
     # The flame waits for the radiators: they open a minute or two after they are told to, and hot
     # water may be standing in the boiler and pipes until they do. Lit before that, the boiler is
     # at its target within a minute, stops, and keeps itself off for minutes. So the target stays
-    # low until this share of the radiators told to open reads open, and the water is this far
-    # under the burn's target; but no longer than this, for a report can be lost.
-    ready_share: float = 0.5
-    ready_under_k: float = 10.0
-    ready_wait: timedelta = timedelta(minutes=4)
+    # low until a radiator reads open and the water is this far under the burn's target; but no
+    # longer than this, for a report can be lost. One small radiator is enough: of the 22 burns of
+    # 24-30 Dec 2026 lit with under 3 kW open 21 were long, as the others opened in time. Asking
+    # for more would have held up a third of all burns for a minute or more.
+    ready_under_k: float = 6.0
+    ready_wait: timedelta = timedelta(minutes=5)
     min_pause: timedelta = timedelta(minutes=6)
     first_pause: timedelta = timedelta(minutes=10)  # until circulation has been seen to last
     max_pause: timedelta = timedelta(minutes=45)
@@ -152,8 +153,7 @@ class GentleDemand:
     warming_worst: float | None = None
     warming_for: datetime | None = None  # the first of the rises of those that are short
     open_kw: float = 0.0  # rated, of every radiator open
-    # The share of the radiators told to open whose valves read open, by size; None: not known.
-    flowing: float | None = None
+    flowing: bool | None = None  # a radiator's valve reads open; None: not known
 
 
 @dataclass(frozen=True)
@@ -164,7 +164,7 @@ class GentleState:
     power: float
     pause_index: int = 0
     lit_at: datetime | None = None  # when the present burn's flame came on
-    ready: bool = False  # the radiators can take this burn's heat: it may light
+    ready: bool = False  # something can take this burn's heat: it may light
     circulation_proven: bool = False
     short_burns: int = 0
     cycle: int = 0
@@ -266,11 +266,10 @@ def _ready(
     waited: timedelta,
     cfg: GentleConfig,
 ) -> bool:
-    """Whether a burn may light: its radiators are open and the water is well under its target."""
-    if reading.flame or waited >= cfg.ready_wait:
+    """Whether a burn may light: a radiator is open and the water is well under its target."""
+    if waited >= cfg.ready_wait:
         return True
-    opened = demand.flowing is None or demand.flowing >= cfg.ready_share
-    return opened and reading.flow <= target - cfg.ready_under_k
+    return demand.flowing is not False and reading.flow <= target - cfg.ready_under_k
 
 
 def _next_aim(state: GentleState, demand: GentleDemand, cfg: GentleConfig) -> float:
@@ -378,7 +377,9 @@ def gentle_step(
         if new.phase != BURN:
             return cfg.pause_targets[new.pause_index], new.power
         target, limit = burns_at(new)
-        return target if new.ready else cfg.pause_targets[new.pause_index], limit
+        # A flame that is on is not put out, but it may be an old reading: it proves nothing.
+        lit = new.ready or reading.flame
+        return target if lit else cfg.pause_targets[new.pause_index], limit
 
     def held(name: str, condition: bool, seconds: float) -> bool:
         if not condition:
@@ -486,7 +487,8 @@ def gentle_step(
     if state.phase == BURN:
         lit_at = state.lit_at or (now if flame else None)
         if lit_at and not flame:
-            if not reading.call:
+            # With the water at its target the boiler stopped itself, whatever is heard of the call.
+            if not reading.call and reading.flow < asked - cfg.valve_under_k:
                 # Evohome's own on-off cycle ended a call that began before the rooms were
                 # opened. It comes back for them, and the burn goes on; NO_CALL if it does not.
                 return stay("call_lost", lit_at=None, lost_calls=state.lost_calls + 1)
@@ -496,6 +498,9 @@ def gentle_step(
                 state, warm, short = replace(state, warm=replace(state.warm.off(), over=True)), 0, 0
             if short >= 3:
                 return stay(fault=SHORT_BURNS, short_burns=short)
+            if not reading.call:
+                lost = state.lost_calls + 1
+                return stay("call_lost", lit_at=None, lost_calls=lost, short_burns=short)
             stops = state.boiler_stops + 1
             if warm:
                 # It is to light again as soon as it can: a pause would only lose time.

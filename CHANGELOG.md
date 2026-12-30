@@ -6,9 +6,10 @@ Remaining commissioning and roadmap work is tracked in the [GitHub backlog index
 
 Gentle heating sometimes lit the boiler for a minute or less: about 1 burn in 25 in a real house. Three causes, all fixed.
 
-- **The flame waits for the radiators.** Valves open a minute or two after they are told to, and the boiler lights within seconds. A burn now holds the flame back until half of the opened radiators read open, for four minutes at the most. The sensor shows `waiting_for_radiators`.
+- **The flame waits for the radiators.** Valves open a minute or two after they are told to, and the boiler lights within seconds. A burn now holds the flame back until one reads open, for five minutes at the most. Most burns have one open already and wait for nothing. The sensor shows `waiting_for_radiators`.
 - **Hot water left standing in the pipes**, after a cylinder run for instance, is given time to go first. Lit into it, the boiler stopped at once and then kept itself off for minutes. The least length of a burn now counts from the flame, not from the decision to light it.
 - **At a scheduled rise** the rooms' new targets arrive some seconds after the time itself. In between, every warm room was shut for ten minutes, just as a burn began.
+- Short flames are also counted when Evohome's call for heat is not heard, so the boiler cannot go on cycling unnoticed.
 - With gentle heating off, nothing changes.
 
 ## 0.45.0 - a switch for deep cold

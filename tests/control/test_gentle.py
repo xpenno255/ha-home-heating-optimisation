@@ -465,43 +465,73 @@ def test_the_house_is_heated_as_usual_with_the_valve_unheard(silent, apart):
 def beginning(reading, flowing, cold=False):
     """A burn that rooms have just been opened for."""
     demand = replace(WANTED, flowing=flowing)
-    state = replace(initial_state(DAY), from_rest=cold)
-    return gentle_step(state, reading, demand, DAY), demand
+    if cold:
+        warming = {"warming": 1.5, "warming_lead": 1.5, "warming_worst": 1.5, "open_kw": 14.0}
+        demand = replace(demand, warming_for=DAY + 2 * HOUR, **warming)
+    step = gentle_step(replace(initial_state(DAY), from_rest=cold), reading, demand, DAY)
+    assert step.state.phase == BURN
+    return step, demand
 
 
-def test_the_flame_waits_for_the_radiators_to_open():
+def test_the_flame_waits_for_a_radiator_to_open():
     """30 Dec 2026, 06:17: lit 14 s after the rooms were told and two minutes before a valve
     opened, the boiler was at its target in 40 s and then kept itself off for ten minutes."""
-    step, shut = beginning(RESTING, 0.0)
-    assert step.state.phase == BURN and step.target == 25.0 and step.cap == 31.0
-    step = gentle_step(step.state, RESTING, replace(shut, flowing=0.4), DAY + timedelta(minutes=2))
+    step, shut = beginning(RESTING, False)
+    assert step.target == 25.0 and step.cap == 31.0
+    step = gentle_step(step.state, RESTING, shut, DAY + timedelta(minutes=2))
     assert step.target == 25.0
-    lit = gentle_step(step.state, RESTING, replace(shut, flowing=0.5), DAY + timedelta(minutes=2))
+    lit = gentle_step(step.state, RESTING, replace(shut, flowing=True), DAY + timedelta(minutes=2))
     assert lit.target == 50.0
     # One that shuts again does not put the flame out.
     later = DAY + timedelta(minutes=3)
     assert gentle_step(lit.state, RESTING, shut, later).target == 50.0
+    # With one open already there is nothing to wait for.
+    assert beginning(RESTING, True)[0].target == 50.0
 
 
 def test_the_flame_does_not_wait_for_ever_nor_for_what_is_not_known():
-    step, shut = beginning(RESTING, 0.0)
-    for minutes_on, target in ((3.9, 25.0), (4, 50.0)):
+    step, shut = beginning(RESTING, False)
+    for minutes_on, target in ((4.9, 25.0), (5, 50.0)):
         now = DAY + timedelta(minutes=minutes_on)
         assert gentle_step(step.state, RESTING, shut, now).target == target
     assert beginning(RESTING, None)[0].target == 50.0
-    # A flame that is on already is not put out.
-    assert beginning(replace(LIT, supply=33.0), 0.0)[0].target == 50.0
 
 
-def test_the_flame_waits_until_hot_water_left_standing_has_gone():
-    """29 Dec 2026, 14:59: water of 65 C from the cylinder run, and a flame of 20 s."""
+@pytest.mark.parametrize("cold,target", [(False, 50.0), (True, 67.0)])
+def test_a_flame_is_not_put_out_but_does_not_end_the_wait(cold, target):
+    """An old reading of the flame may be all that is left of the hot water run before."""
+    step, shut = beginning(replace(LIT_COLD, power=31.0), False, cold)
+    assert step.target == target and not step.state.ready
+    now = DAY + timedelta(seconds=20)
+    assert gentle_step(step.state, RESTING, shut, now).target == 25.0
+
+
+@pytest.mark.parametrize("cold,target", [(False, 50.0), (True, 67.0)])
+def test_the_flame_waits_until_hot_water_left_standing_has_gone(cold, target):
+    """29 Dec 2026, 04:57 and 14:59: water of 65 C from the cylinder run, and flames of 30 and 20 s."""
     hot = replace(RESTING, flow=65.0, supply=65.0, ret=63.0, pump=False)
-    step, opened = beginning(hot, 1.0, cold=True)
-    assert step.state.phase == BURN and step.target == 25.0
+    step, opened = beginning(hot, True, cold)
+    assert step.state.warm.on == cold and step.target == 25.0
     now = DAY + timedelta(minutes=1)
-    cooler = replace(RESTING, flow=40.5)
+    cooler = replace(RESTING, flow=target - 5.0)
     assert gentle_step(step.state, cooler, opened, now).target == 25.0
-    assert gentle_step(step.state, replace(cooler, flow=40.0), opened, now).target == 50.0
+    assert gentle_step(step.state, replace(cooler, flow=target - 6.0), opened, now).target > 48
+
+
+def test_short_flames_at_the_target_are_counted_with_the_call_unheard_too():
+    """Behind a valve that is shut, with neither relay heard, they would go on for ever."""
+    state, faults = replace(initial_state(DAY), phase=BURN), []
+    for second in range(0, 1800, 10):
+        flame = second % 300 >= 260
+        reading = replace(LIT if flame else RESTING, call=False, valve=False, flow=51.0)
+        if not flame and second % 300 > 20:
+            reading = replace(reading, flow=35.0)
+        step = gentle_step(state, reading, WANTED, DAY + timedelta(seconds=second))
+        state = step.state
+        if step.fault:
+            faults.append((second, step.fault))
+            break
+    assert faults and faults[0][1] == gentle.SHORT_BURNS and faults[0][0] <= 1500
 
 
 def test_the_least_length_of_a_burn_counts_from_its_flame():
@@ -512,16 +542,16 @@ def test_the_least_length_of_a_burn_counts_from_its_flame():
         assert state.phase == phase
 
 
-def test_radiators_are_seen_to_open_by_their_size():
-    rooms = [
-        GentleRoom("big", 19.0, 19.0, 20.0, 6.0, valve=0.2),
-        GentleRoom("small", 19.0, 19.0, 20.0, 2.0, valve=1.0),
-        GentleRoom("silent", 19.0, 19.0, 20.0, 9.0),
-        GentleRoom("shut", 21.0, 21.0, 20.0, 9.0, valve=1.0),
-    ]
-    state = GentleRoomsState(opened={k: DAY for k in ("big", "small", "silent")})
-    assert flowing(state, rooms) == 0.25
-    assert flowing(state, rooms[2:]) is None
+def test_any_open_radiator_will_do_and_one_not_heard_is_not_waited_for():
+    def room(key, valve):
+        return GentleRoom(key, 19.0, 19.0, 20.0, 6.0, valve=valve)
+
+    told = GentleRoomsState(opened={"a": DAY, "b": DAY})
+    assert flowing(told, [room("a", 0.2), room("b", 0.0), room("c", None)]) is False
+    assert flowing(told, [room("a", 0.2), room("b", 1.0)]) is True
+    assert flowing(told, [room("a", 0.2), room("b", 0.0), room("c", 1.0)]) is True
+    assert flowing(told, [room("a", 0.2), room("b", None)]) is None
+    assert flowing(GentleRoomsState(), [room("a", 0.0)]) is None
 
 
 def test_a_pause_relights_sooner_while_a_main_room_is_recovering():

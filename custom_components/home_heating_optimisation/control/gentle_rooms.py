@@ -388,13 +388,12 @@ def radiators_shut(state: GentleRoomsState, rooms: list[GentleRoom], valve: bool
     )
 
 
-def flowing(state: GentleRoomsState, rooms: list[GentleRoom]) -> float | None:
-    """The share, by size, of the radiators told to open whose valves read open; None: not known."""
-    known = [r for r in rooms if r.room_id in state.opened and r.valve is not None]
-    size = sum(r.rated_kw for r in known)
-    if not size:
-        return None
-    return sum(r.rated_kw for r in known if r.valve >= WELL_OPEN) / size
+def flowing(state: GentleRoomsState, rooms: list[GentleRoom]) -> bool | None:
+    """Whether any radiator's valve reads open; None: not known of one that was told to open."""
+    if any(r.valve is not None and r.valve >= WELL_OPEN for r in rooms):
+        return True
+    silent = any(r.valve is None for r in rooms if r.room_id in state.opened)
+    return False if state.opened and not silent else None
 
 
 def _calling(room) -> bool:
