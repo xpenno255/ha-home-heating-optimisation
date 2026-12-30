@@ -553,6 +553,21 @@ def test_short_calls_of_evohomes_own_are_not_the_boilers_doing():
     assert state.lost_calls >= 3 and state.short_burns == 0
 
 
+def test_a_long_flame_ends_the_count_of_short_ones_however_it_ends():
+    """Short flames with the call unheard, each followed by a long one with it heard."""
+    state, counts = replace(initial_state(DAY), phase=BURN), set()
+    for second in range(0, 4 * 2400, 10):
+        into, healthy = second % 1200, second % 2400 >= 1200
+        flame = 300 <= into < (900 if healthy else 480)
+        call = healthy and into < 900
+        reading = replace(LIT if flame else RESTING, call=call, valve=flame or call)
+        step = gentle_step(state, reading, WANTED, DAY + timedelta(seconds=second))
+        state = step.state
+        assert step.fault is None
+        counts.add((healthy and into >= 900, state.short_burns))
+    assert counts == {(False, 0), (False, 1), (True, 0)}
+
+
 def test_the_least_length_of_a_burn_counts_from_its_flame():
     state = replace(initial_state(DAY), phase=BURN, ready=True)
     full = replace(LIT, supply=46.0)

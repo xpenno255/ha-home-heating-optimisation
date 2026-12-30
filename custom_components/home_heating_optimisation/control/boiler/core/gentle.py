@@ -490,14 +490,16 @@ def gentle_step(
         lit_at = state.lit_at or (now if flame else None)
         state = replace(state, called=state.called or bool(call))
         if lit_at and not flame:
+            brief = now - lit_at < cfg.min_burn
             if state.called and not reading.call:
                 # Evohome's own on-off cycle ended a call that began before the rooms were
                 # opened. It comes back for them, and the burn goes on; NO_CALL if it does not.
-                lost = state.lost_calls + 1
-                return stay("call_lost", lit_at=None, lost_calls=lost, called=False)
+                changes = {"lit_at": None, "lost_calls": state.lost_calls + 1, "called": False}
+                # Not the boiler's doing, so not counted; but a long flame ends the count.
+                return stay("call_lost", short_burns=state.short_burns if brief else 0, **changes)
             # A call that was never heard cannot be said to have ended: short flames count then
             # too, or the boiler could go on and off behind a shut valve without anyone knowing.
-            short = state.short_burns + 1 if now - lit_at < cfg.min_burn else 0
+            short = state.short_burns + 1 if brief else 0
             if warm and short >= cfg.warm.stops_most:
                 # The radiators take less than it gives: ordinary burns and pauses from here.
                 state, warm, short = replace(state, warm=replace(state.warm.off(), over=True)), 0, 0
