@@ -10,6 +10,8 @@ Each source-derived sensor includes `quality`, `source_entity` and
   temperature entities in the user's preferred units.
 - Separate demand sensors use 0–100 with `%`, or a unitless fraction from 0–1.
 - Climate `heat_demand` is treated as a fraction from 0–1.
+- For a RAMSES zone both are replaced by the position of its most open radiator valve; see
+  [radiator valves](#radiator-valves).
 - Nonfinite values, unsupported units and out-of-range demand are rejected.
 
 | Input | Maximum time since HA last received a report |
@@ -30,6 +32,26 @@ attribute freshness cannot be established independently.
 
 Download diagnostics returns quality/count information without room names, entity
 IDs or temperature history. Source provenance remains visible locally on sensors.
+
+## Radiator valves
+
+RAMSES RF (`ramses_cc`) changed what it publishes as a zone's heat demand. Up to 0.61.7 it is the
+position of the zone's most open radiator valve. From 0.61.8 it is converted to the figure on the
+Evohome screen: a valve that is open 30 % or less reads 0, one that is open 54 % reads 18 %.
+
+HHO needs the position, so it reads the radiator valves' own demand sensors and takes the most open
+one. They read the same in either version, so there is nothing to set and updating RAMSES RF does
+not change what HHO sees. This goes for the thermostat's `heat_demand` and for the zone's demand
+sensor, wherever they are configured.
+
+- Which valves belong to a zone comes from the controller's status entity in RAMSES RF.
+- Every valve's heat demand sensor must be there and enabled. If one is missing, the zone's own
+  figure is used, and after ten minutes the log says so.
+- The control report lists the sensors in use for each room as `valve_sensors`; an empty list means
+  the zone's own figure.
+- With underfloor heating, electric zones or another integration, the zone's own figure is used.
+- Historical analytics that has to be rebuilt from Recorder uses the zone's figure as it was
+  recorded, converted or not.
 
 ## Renamed entities
 
