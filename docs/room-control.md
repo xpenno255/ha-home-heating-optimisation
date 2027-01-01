@@ -24,6 +24,22 @@ A controller that cannot be read changes nothing. Eco, day off and custom are no
 The rooms card shows "Paused" while this applies, and the daily scorecard counts the hours
 (`passive_hours`).
 
+## At-home mode
+
+For a bank holiday or a day off: a weekday heated like a Saturday. Each room has a **Control at
+home enabled** switch, off by default. Turn it on for the rooms that should take part, then use
+`input_boolean.at_home_mode` (a helper you create) on the day.
+
+- **Turned on before 18:00** it covers that day. **From 18:00** it covers the next day as well,
+  so the morning's warm-up already aims for it.
+- It turns itself off at the midnight that ends its last day. Turn it off and on again to start
+  afresh. A restart does not end it.
+- Saturday's times and temperatures both apply. Saturday and Sunday keep their own.
+- Evohome's own schedule is not changed. HHO sends the target as it always does, so outside its
+  operating window, or if it stops, the room is on its weekday schedule.
+- A dial turned to exactly the weekday's temperature is taken for the schedule, not for a hand.
+- It needs the room's weekly schedule from RAMSES RF. Without it the room keeps its weekday.
+
 ## Away setback
 
 Options: **Away setback**, off until enabled. While every chosen person is away, each room's

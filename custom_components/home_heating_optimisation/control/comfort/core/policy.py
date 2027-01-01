@@ -82,6 +82,9 @@ class ZoneState:
     next_switchpoint_setpoint: float | None = None
     previous_schedule_setpoint: float | None = None  # value before the last schedule change
     schedule_changed_at: datetime | None = None  # when the schedule source last changed value
+    # What Evohome's own schedule says while HHO follows another one (at-home mode), else None.
+    # A zone on it is following its schedule too, not a hand.
+    controller: ZoneState | None = None
 
 
 @dataclass(frozen=True)
@@ -293,12 +296,30 @@ def _manual_override(inp: PolicyInputs) -> bool:
         and inp.now - at <= timedelta(minutes=p.recent_write_minutes)
         for value, at in m.recent_writes
     )
-    matches_schedule = (
-        z.schedule_setpoint is not None and abs(z.current_setpoint - z.schedule_setpoint) < tol
-    )
     matches_unconfirmed = not hold_standing and _at_unconfirmed(inp)
-    if matches_ours or matches_recent or matches_schedule or matches_unconfirmed:
+    if matches_ours or matches_recent or matches_unconfirmed:
         return False
+    # If we never wrote anything, a non-schedule setpoint is still someone else's doing.
+    return not any(
+        _follows(z.current_setpoint, schedule, inp) for schedule in (z, z.controller) if schedule
+    )
+
+
+def _at_schedule(z: ZoneState, tol: float) -> bool:
+    """The zone is at the scheduled value: HHO's or, in at-home mode, Evohome's own."""
+    return z.current_setpoint is not None and any(
+        s.schedule_setpoint is not None and abs(z.current_setpoint - s.schedule_setpoint) < tol
+        for s in (z, z.controller)
+        if s is not None
+    )
+
+
+def _follows(current: float, z: ZoneState, inp: PolicyInputs) -> bool:
+    """Whether a zone at ``current`` may be following the schedule ``z`` describes."""
+    p = inp.params
+    tol = p.step / 2 + 1e-6
+    if z.schedule_setpoint is not None and abs(current - z.schedule_setpoint) < tol:
+        return True
     # Around a switchpoint the cloud schedule source lags the zone by minutes: a zone already
     # sitting at the next switchpoint's value is following its schedule, not a hand. Before the
     # switchpoint the window must also cover evohome's optimum start, which raises the zone to
@@ -306,25 +327,22 @@ def _manual_override(inp: PolicyInputs) -> bool:
     if (
         z.next_switchpoint_setpoint is not None
         and z.next_switchpoint_at is not None
-        and abs(z.current_setpoint - z.next_switchpoint_setpoint) < tol
+        and abs(current - z.next_switchpoint_setpoint) < tol
     ):
         ahead = (z.next_switchpoint_at - inp.now).total_seconds()
         before = max(p.switchpoint_grace_minutes, p.preheat_release_minutes) * 60
         if -p.switchpoint_grace_minutes * 60 <= ahead <= before:
-            return False
+            return True
     # Just after a switchpoint the zone lags the schedule the other way: still holding the
     # previous scheduled value while the source already reports the new one.
-    if (
+    return (
         z.previous_schedule_setpoint is not None
         and z.schedule_changed_at is not None
-        and abs(z.current_setpoint - z.previous_schedule_setpoint) < tol
+        and abs(current - z.previous_schedule_setpoint) < tol
         and timedelta(0)
         <= inp.now - z.schedule_changed_at
         <= timedelta(minutes=p.switchpoint_grace_minutes)
-    ):
-        return False
-    # If we never wrote anything, a non-schedule setpoint is still someone else's doing.
-    return True
+    )
 
 
 def _write_needed(target: float, m: OverrideMemory, inp: PolicyInputs) -> bool:
@@ -448,11 +466,7 @@ def decide(inp: PolicyInputs) -> Decision:
     # exits are expiry or the user putting the zone back on its schedule.
     z = inp.zone
     hold = _hold_standing(m, inp.now)
-    back_at_schedule = (
-        z.current_setpoint is not None
-        and z.schedule_setpoint is not None
-        and abs(z.current_setpoint - z.schedule_setpoint) < tol
-    )
+    back_at_schedule = _at_schedule(z, tol)
     if hold and back_at_schedule:
         m = replace(m, manual_detected_at=None, manual_release_at=None, manual_setpoint=None)
     elif hold or _manual_override(inp):

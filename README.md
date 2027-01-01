@@ -66,7 +66,7 @@ While the Evohome controller itself is set to **Away** or **Off**, all of it sta
 | --- | --- |
 | Each room, observed | Air temperature, commanded air target, air target deficit, heat demand |
 | System, observed | Outdoor, flow and return temperature, flow setpoint readback, operating state, space heating and DHW active, input availability |
-| Each room, controlled | Mode select; `state` sensor with the decision and its reason; comfort and air targets, felt temperature, schedule, offset; switches for enabled, occupancy, sensor match, predictive maintenance and braking; numbers for trust, caps and overdrive |
+| Each room, controlled | Mode select; `state` sensor with the decision and its reason; comfort and air targets, felt temperature, schedule, offset; switches for enabled, occupancy, at-home mode, sensor match, predictive maintenance and braking; numbers for trust, caps and overdrive |
 | Boiler | Mode select; mode sensor with the decision and its reason; flow setpoint, hot water and cycling status; numbers for the design point, return ceiling and DHW delta; switches; a DHW reset button; [estimated efficiency](docs/boiler-efficiency.md), burner starts and burn length |
 | Hot water | Target schedule and cutoff status, visitor mode switch and end time |
 | Warm-up | Pre-heat, optimum start, and per-room start and stop predictions |

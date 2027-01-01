@@ -29,6 +29,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                     else [
                         "enabled",
                         "occupancy_enabled",
+                        "at_home_enabled",
                         "sensor_match_enabled",
                         "predictive_maintenance_enabled",
                         "predictive_braking_enabled",

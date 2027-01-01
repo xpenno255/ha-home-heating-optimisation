@@ -2,6 +2,13 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.46.0 - at-home mode
+
+- **A weekday heated like a Saturday**, for a bank holiday or a day off. Turn on `input_boolean.at_home_mode` and the rooms chosen for it follow Saturday's times and temperatures. Each room has a new switch, **Control at home enabled**, off by default. See [at-home mode](docs/room-control.md#at-home-mode).
+- Turned on before 18:00 it covers that day; from 18:00 it covers the next day too, morning warm-up included. It turns itself off at the midnight that ends its last day, and is remembered after a restart.
+- Evohome keeps its own weekly schedule. A zone that goes back to it for a moment is not taken for a target set by hand.
+- With the new switches off, nothing changes.
+
 ## 0.45.2 - ready for RAMSES RF 0.61.8 and later
 
 - **Radiator valves are read directly.** From 0.61.8, RAMSES RF converts a zone's heat demand to the figure on the Evohome screen: a valve that is open 30 % or less reads 0. HHO would have taken open radiators for shut ones. It now reads each zone's radiator valves themselves and takes the most open one, which is the same in every version. There is nothing to set. See [radiator valves](docs/source-identity.md#radiator-valves).

@@ -25,7 +25,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
-from ...optimum.model import next_switchpoints
+from ...optimum.model import last_switchpoint, next_switchpoints, setpoint_at
+from ..at_home import saturday_week
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     AFTERNOON_END,
@@ -393,6 +394,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         gentle_until=None,
         cycle_hint=None,
         passive_hint=None,
+        at_home_hint=None,
         stale_limit=None,
     ) -> None:
         self._cycle_lock = asyncio.Lock()
@@ -429,6 +431,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         # ``() -> str | None``: why the integration must stand down (the Evohome controller
         # is in away or off), or None. While set the room is left alone, as in holiday mode.
         self._passive_hint = passive_hint or (lambda: None)
+        self._at_home_hint = at_home_hint or (lambda now: ())
         # ``() -> timedelta | None``: how long the room's own air sensor may go unheard
         # before the thermostat's reading stands in (the sensor watch); None: no limit.
         self._stale_limit = stale_limit or (lambda: None)
@@ -439,6 +442,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._gap_evidence_at: datetime | None = None  # see _sensor_gap
         self._overdrive = self._restored_overdrive(store)
         self.predictive_maintenance_enabled = False
+        self.at_home_enabled = False  # follow Saturday's schedule in at-home mode
         self.predictive_braking_enabled = False
         self._cooling = CoolingTrend()
         self._air_fallback_since: datetime | None = None
@@ -891,6 +895,17 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                         sched, origin = radio, "ramses (cloud schedule out of date)"
                         # Its next switchpoint too, or the room would not take up a pre-heat.
                         nxt_at, nxt_sp = self._next_from_ramses(primary, now, record)
+        controller = None
+        week = self._at_home_week(now, record)
+        local = dt_util.as_local(now)
+        at_home = setpoint_at(week, local) if week else None
+        if at_home is not None:
+            controller = self._controllers_own(sched, nxt_at, nxt_sp, local, record)
+            sched, origin = at_home, "at home (Saturday's schedule)"
+            upcoming = next_switchpoints(week, local, 1)
+            nxt_at, nxt_sp = (
+                (dt_util.as_utc(upcoming[0][0]), upcoming[0][1]) if upcoming else (None, None)
+            )
         if record:
             self._schedule_source = origin
         # Track schedule value changes so the policy can excuse a zone briefly lagging a switchpoint.
@@ -911,6 +926,37 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             next_switchpoint_setpoint=nxt_sp,
             previous_schedule_setpoint=float(prev_sp) if prev_sp is not None else None,
             schedule_changed_at=dt_util.as_utc(changed_at) if changed_at is not None else None,
+            controller=controller,
+        )
+
+    def _at_home_week(self, now: datetime, record: bool = True) -> list | None:
+        """The week with Saturday on the days at-home mode covers; None when it changes nothing."""
+        days = self._at_home_hint(now) if self.at_home_enabled else ()
+        if not days:
+            return None
+        return saturday_week(
+            self._ramses_schedule(self._config.get(CONF_PRIMARY_CLIMATE), record), days
+        )
+
+    def weekly_schedule(self, now: datetime) -> list | None:
+        """The weekly schedule this room is heated by, at-home mode included."""
+        return self._at_home_week(now) or self._ramses_schedule(
+            self._config.get(CONF_PRIMARY_CLIMATE)
+        )
+
+    def _controllers_own(self, sched, nxt_at, nxt_sp, local, record) -> ZoneState:
+        """Evohome's own schedule as the policy needs it to recognise a zone that is on it."""
+        own = self._ramses_schedule(self._config.get(CONF_PRIMARY_CLIMATE), record)
+        last = last_switchpoint(own, local)
+        return ZoneState(
+            current_setpoint=None,
+            schedule_setpoint=sched,
+            next_switchpoint_at=nxt_at,
+            next_switchpoint_setpoint=nxt_sp,
+            previous_schedule_setpoint=(
+                setpoint_at(own, last[0] - timedelta(seconds=1)) if last else None
+            ),
+            schedule_changed_at=dt_util.as_utc(last[0]) if last else None,
         )
 
     def _ramses_schedule(self, entity_id: str | None, record: bool = True) -> list | None:
@@ -2248,7 +2294,9 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
     def _startup_value_agrees(self, value: float, zone: ZoneState) -> bool:
         """True when the reported target matches persisted ownership or the schedule."""
         memory = self._memory()
-        known = (memory.last_written_setpoint, memory.manual_setpoint, zone.schedule_setpoint)
+        known = [memory.last_written_setpoint, memory.manual_setpoint, zone.schedule_setpoint]
+        if zone.controller is not None:
+            known.append(zone.controller.schedule_setpoint)
         return any(k is not None and abs(value - k) <= THERMOSTAT_STEP / 2 for k in known)
 
     async def _async_update_data(self) -> OTCoordinatorData:
