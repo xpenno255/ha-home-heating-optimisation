@@ -30,7 +30,7 @@ def _round(value, digits=1):
 
 def _demand(controls, c):
     """The room's Evohome heat demand in %, from its primary thermostat (None if unknown)."""
-    state = controls.hass.states.get(c._config.get("primary_climate") or "")
+    state = controls.reading(c._config.get("primary_climate"))
     try:
         value = float(state.attributes.get("heat_demand")) if state else None
     except TypeError, ValueError:

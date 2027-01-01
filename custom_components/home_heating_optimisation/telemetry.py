@@ -1,4 +1,4 @@
-"""Freshness from actual MQTT payloads, independent of HA value deduplication."""
+"""Source readings: MQTT payloads by when they came in, zones by how open their valves are."""
 
 import json
 import logging
@@ -11,6 +11,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
+from .valves import RadiatorValves
+
 LOGGER = logging.getLogger(__name__)
 RETRY = timedelta(seconds=10)
 
@@ -19,6 +21,7 @@ class Telemetry:
     def __init__(self, hass, bindings):
         self.hass = hass
         self.bindings = {b["entity_id"]: b for b in bindings}
+        self.valves = RadiatorValves(hass)
         self.received = {}
         self.unsubscribers = []
         self.listeners = []
@@ -109,7 +112,7 @@ class Telemetry:
     def get(self, entity_id):
         source = self.hass.states.get(entity_id)
         if source is None or entity_id not in self.bindings:
-            return source
+            return self.valves.corrected(source)
         if source.state in ("unavailable", "unknown"):
             return source
         if entity_id not in self.received:

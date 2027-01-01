@@ -301,7 +301,7 @@ class GentleWatch:
                 ours = ours and c.mode == "active"
             else:
                 ours = ours or d.state == "shadow"
-            climate = self.hass.states.get(c._config.get("primary_climate") or "")
+            climate = self.controls.reading(c._config.get("primary_climate"))
             valve = climate.attributes.get("heat_demand") if climate else None
             rooms.append(
                 GentleRoom(

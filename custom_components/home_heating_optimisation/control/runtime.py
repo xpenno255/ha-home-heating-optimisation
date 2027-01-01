@@ -286,11 +286,15 @@ class Controls:
             return 0.0, "off"
         return away.step(now), away.status
 
+    def reading(self, entity_id):
+        """A source as every controller reads it (see ``Telemetry.get``), or None."""
+        return self.heating.telemetry.get(entity_id) if entity_id else None
+
     def _spread_rooms(self, exclude):
         rooms = []
         for room_id, c in self.rooms.items():
             d = c.data
-            state = self.hass.states.get(c._config.get("primary_climate") or "")
+            state = self.reading(c._config.get("primary_climate"))
             valve = state.attributes.get("heat_demand") if state is not None else None
             valve = float(valve) if isinstance(valve, (int, float)) and 0 <= valve <= 1 else None
             rated = (d.installed_output_dt50_w or 0.0) / 1000 if d else 0.0
@@ -871,6 +875,10 @@ class Controls:
                     **asdict(c.data),
                     "write_status": c.write_status,
                     "activation_block": self.guard_reason(rid),
+                    # Empty: the zone's own heat demand is used.
+                    "valve_sensors": self.heating.telemetry.valves.sources(
+                        c._config.get("primary_climate")
+                    ),
                 }
                 for rid, c in self.rooms.items()
                 if c.data

@@ -2,6 +2,12 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.45.2 - ready for RAMSES RF 0.61.8 and later
+
+- **Radiator valves are read directly.** From 0.61.8, RAMSES RF converts a zone's heat demand to the figure on the Evohome screen: a valve that is open 30 % or less reads 0. HHO would have taken open radiators for shut ones. It now reads each zone's radiator valves themselves and takes the most open one, which is the same in every version. There is nothing to set. See [radiator valves](docs/source-identity.md#radiator-valves).
+- The control report lists the sensors used for each room as `valve_sensors`. If a valve's sensor is missing or disabled, the zone's own figure is used and the log says so.
+- With RAMSES RF 0.61.7, nothing changes.
+
 ## 0.45.1 - no more very short burns
 
 Gentle heating sometimes lit the boiler for a minute or less: about 1 burn in 25 in a real house. Three causes, all fixed.
