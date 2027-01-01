@@ -19,6 +19,7 @@ from ..optimum.learning import DEFAULT_COAST_UP_K
 from ..optimum.preheat import PreheatRoom
 from ..optimum.preheat_policy import preheat_config
 from ..stopping import async_listen_stop
+from .at_home import AtHome
 from .away import AwayTracker, away_config
 from .boiler.coordinator import BFCCoordinator
 from .boiler.core.warmup import overdrive_k
@@ -94,6 +95,7 @@ class Controls:
         self.spread = Spread()
         self.cycle_watch = CycleWatch(hass, self.journal_event)
         self.gentle = GentleWatch(hass, self)
+        self.at_home = AtHome(self)
         self.closed = False
         self.ready = False
         self.lock = asyncio.Lock()
@@ -259,6 +261,7 @@ class Controls:
                 gentle_hint=lambda rid=room_id: self.gentle.room_target(rid),
                 gentle_until=lambda rid=room_id: self.gentle.room_until(rid),
                 passive_hint=self.passive_reason,
+                at_home_hint=self.at_home.covered,
                 stale_limit=lambda: stale_limit(self.heating.config),
             )
             c.mode = "shadow"
@@ -636,6 +639,7 @@ class Controls:
             for key in (
                 "enabled",
                 "occupancy_enabled",
+                "at_home_enabled",
                 "sensor_match_enabled",
                 "predictive_maintenance_enabled",
                 "predictive_braking_enabled",
@@ -643,6 +647,8 @@ class Controls:
                 value = self.settings.get("flags", {}).get(f"{scope}:{key}")
                 if value is not None and hasattr(c, key):
                     setattr(c, key, value)
+        self.at_home.start()
+        await self.at_home.step(dt_util.utcnow())
         self.ready = True
         # Only persisted, completed ownership can restore active modes.
         if self.settings.get("ownership") == "ready" and not self.conflicts():
@@ -1085,6 +1091,7 @@ class Controls:
     async def stop(self):
         first = not self.closed
         self.cycle_watch.stop()
+        self.at_home.stop()
         if first:
             await self.gentle.hand_back()
         self.closed = True

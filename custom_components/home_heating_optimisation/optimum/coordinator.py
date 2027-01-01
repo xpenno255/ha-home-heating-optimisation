@@ -425,7 +425,7 @@ class Optimum:
         ):
             return current, data.next_switchpoint_at, data.next_switchpoint_setpoint
         try:
-            schedule = c._ramses_schedule(c._config.get("primary_climate"))
+            schedule = c.weekly_schedule(now)
             local = dt_util.as_local(now)
             upcoming = next_switchpoints(schedule, local, 1)
             current = setpoint_at(schedule, local) if current is None else current
@@ -444,7 +444,7 @@ class Optimum:
         if switch is not None and switch[2] - switch[0] >= MIN_STEP_K:
             return switch[1], switch[0], switch[2]
         try:
-            schedule = c._ramses_schedule(c._config.get("primary_climate"))
+            schedule = c.weekly_schedule(now)
             local = dt_util.as_local(now)
             previous = setpoint_at(schedule, local)
             for at, setpoint in next_switchpoints(schedule, local, 8):

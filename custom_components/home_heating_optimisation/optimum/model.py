@@ -360,6 +360,12 @@ def next_switchpoints(schedule, now_local, count=2):
 
 def setpoint_at(schedule, now_local):
     """The scheduled setpoint in force at ``now_local``: the latest switchpoint before it."""
+    last = last_switchpoint(schedule, now_local)
+    return last[1] if last else None
+
+
+def last_switchpoint(schedule, now_local):
+    """``(when, setpoint)`` of the latest switchpoint at or before ``now_local``, or None."""
     for offset in range(8):
         day = now_local.date() - timedelta(days=offset)
         past = [
@@ -368,5 +374,5 @@ def setpoint_at(schedule, now_local):
             if at <= now_local
         ]
         if past:
-            return max(past, key=lambda item: item[0])[1]
+            return max(past, key=lambda item: item[0])
     return None
