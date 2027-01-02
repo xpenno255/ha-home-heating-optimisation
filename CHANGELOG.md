@@ -11,6 +11,7 @@ For a house whose Living room reached its target two and a half hours late on a 
 - **No more settling a few tenths short in the cold.** After a warm-up, and all day, the water goes up to what holds the main rooms in this weather, from a shortfall of 0.1 °C. One figure per main room is learnt for it.
 - **Gentle heating at night**, a new switch that is off by default. On, gentle heating also runs at night and for rooms outside their operating window, and holds them at their scheduled temperature without the comfort correction. Longer burns and steadier rooms, for some more gas. See [the night](docs/gentle-heating.md#the-night).
 - **A small room that starts first no longer ends the hot warm-up for the big one.**
+- **An open window during a warm-up before a room's operating window** made HHO send the window temperature and the schedule in turn, every few seconds. It now sends the window temperature once and keeps it, and a thermostat turned by hand in that time is left alone.
 - **No false "boiler did not light".** With hot water left by a warm-up and one small radiator open, the boiler rightly stays off for a while. That ended gentle heating after 15 minutes; it now gets 45, if the zone valve and a radiator are known to be open.
 - Tested against a simulated house fitted to twelve nights, not yet on a real morning.
 

@@ -109,6 +109,10 @@ around the clock. It applies to the night hours and to every room outside its op
   the top-up it has by day, since nobody sits there to feel a cold wall;
 - the circulation room closes at its own night temperature, like the others;
 - the morning's warm-up is still the hot one, and hot water still comes first;
+- a thermostat turned by hand and an open window count as they do by day. So a room with a window left
+  open at night is set to the window temperature until it is shut;
+- from ten minutes before hot water is due until it is heard to begin (or for 10 to 25 minutes, if it
+  does not), normal control has the boiler, so the cylinder is heated even if its valve is heard late;
 - if gentle heating has to let go, normal control has the house, as by day.
 
 It works at once and is remembered. It costs some gas, because the rooms are warmer at night: on a simulated house

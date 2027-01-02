@@ -143,6 +143,9 @@ class PolicyInputs:
     # stands in for the model target; a hand on the dial and open windows still win, and a
     # warm-up for a rise ahead may start before the operating window, like HHO's pre-heat.
     gentle_setpoint: float | None = None
+    # Gentle heating has this room though it is outside its operating window: all night, or from
+    # its warm-up's start. A hand and an open window then count even while it tells it nothing.
+    gentle_holds: bool = False
     # Why the integration is stood down (the Evohome controller is in away or off), or None.
     passive_reason: str | None = None
 
@@ -439,7 +442,8 @@ def decide(inp: PolicyInputs) -> Decision:
         and inp.zone.next_switchpoint_at is not None
         and inp.zone.next_switchpoint_at > inp.now
     )
-    if not inp.within_time_window and not preheat_due and inp.gentle_setpoint is None:
+    outside = not inp.within_time_window and not preheat_due and inp.gentle_setpoint is None
+    if outside and not inp.gentle_holds:
         return _release_or_none(State.OUTSIDE_WINDOW, "outside operating window", inp, m)
 
     # 2. Zone deliberately off (parked at the evohome floor): hands off, and never "manual".
@@ -560,6 +564,16 @@ def decide(inp: PolicyInputs) -> Decision:
                 would_write=_bound(inp.gentle_setpoint, p),
             )
         return _write(State.ACTIVE, inp.gentle_setpoint, "gentle heating", inp, m)
+
+    # Held, and told nothing now: its schedule has it.
+    if outside:
+        if m.manual_detected_at is not None and not inp.shadow_mode:
+            # What a hand had set has had its time. Should this not arrive, it is a new hold.
+            m = replace(m, manual_detected_at=None, manual_release_at=None, manual_setpoint=None)
+            return Decision(
+                State.OUTSIDE_WINDOW, Action.RELEASE, None, "manual hold over; back to schedule", m
+            )
+        return _release_or_none(State.OUTSIDE_WINDOW, "outside operating window", inp, m)
 
     # 4b. HHO pre-heat: the planner says this room should be warming for the switchpoint
     # ahead. Manual hold and open windows (above) still win. The override is written like

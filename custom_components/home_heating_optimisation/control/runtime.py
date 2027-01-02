@@ -259,6 +259,7 @@ class Controls:
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
                 cycle_hint=self.cycle_watch.estimate,
                 gentle_hint=lambda rid=room_id: self.gentle.room_target(rid),
+                gentle_holds=lambda rid=room_id: self.gentle.room_held(rid),
                 gentle_until=lambda rid=room_id: self.gentle.room_until(rid),
                 passive_hint=self.passive_reason,
                 at_home_hint=self.at_home.covered,
