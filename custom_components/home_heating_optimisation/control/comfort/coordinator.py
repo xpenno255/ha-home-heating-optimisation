@@ -391,6 +391,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         away_setback=None,
         spread_hint=None,
         gentle_hint=None,
+        gentle_holds=None,
         gentle_until=None,
         cycle_hint=None,
         passive_hint=None,
@@ -424,6 +425,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._cycle_hint = cycle_hint
         # ``() -> (steering, target for the zone or None)``: see control.gentle_watch.
         self._gentle_hint = gentle_hint or (lambda: (False, None))
+        self._gentle_holds = gentle_holds or (lambda: False)
         # ``() -> datetime | None``: when a radiator turned down for hot water must be back.
         self._gentle_until = gentle_until or (lambda: None)
         self._last_cycle_proposal = None
@@ -2619,6 +2621,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             holiday_mode=self._is_on(ENTITY_HOLIDAY_MODE) is True,
             passive_reason=passive,
             gentle_setpoint=d.gentle_setpoint,
+            gentle_holds=passive is None and bool(self._gentle_holds()),
             within_time_window=d.time_window_active,
             shadow_mode=self._mode != MODE_ACTIVE,
             computed_setpoint=computed,

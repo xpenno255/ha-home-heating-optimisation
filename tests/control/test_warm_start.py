@@ -122,8 +122,11 @@ def test_it_is_over_when_the_least_power_is_more_than_the_radiators_take():
 
 
 def test_once_over_it_stays_over():
-    warm = warm_step(WarmStart(over=True), water(30, 25), need(3.0), 31.0, DAY, CFG)
-    assert warm.over and not warm.on
+    """Unless clearly more radiator opens: a small room may begin well before the big one."""
+    over = WarmStart(over=True, over_kw=4.0)
+    for kw, on in ((4.0, False), (6.5, False), (7.0, True)):
+        warm = warm_step(over, water(30, 25), replace(need(3.0), open_kw=kw), 31.0, DAY, CFG)
+        assert (warm.over, warm.on) == (not on, on)
 
 
 def test_it_counts_the_heat_that_is_under_way():
@@ -144,3 +147,26 @@ def test_it_does_not_send_something_new_at_every_look():
         warm = warm_step(warm, water(flow, 50.0), need(2.0), 31.0, now, CFG)
         asked.add((warm.power, warm.target))
     assert len(asked) <= 2
+
+
+def test_with_the_water_that_holds_the_rooms_known_it_comes_down_to_that_and_no_lower():
+    def ceiling(short, hold, before=120):
+        """What the water is brought to: the target of a flame that is off is no help."""
+        low, high = 30.0, 75.0
+        while high - low > 0.05:
+            mean = (low + high) / 2
+            now = DUE - timedelta(minutes=before)
+            warm = warm_step(
+                WarmStart(), water(mean + 3, mean - 3, 31.0), need(short, hold=hold), 31.0, now, CFG
+            )
+            low, high = (mean, high) if warm.much_since is None else (low, mean)
+        return low - CFG.too_much_k
+
+    # Short of it the water stays hot for longer than without, and ends where the rooms stay warm.
+    assert ceiling(0.7, 46.0) == pytest.approx(54.0, abs=1.5)
+    assert ceiling(0.15, 46.0) == pytest.approx(48.0, abs=0.5)
+    assert ceiling(0.15, 38.0) < ceiling(0.15, 46.0) < ceiling(0.15, 60.0)
+    assert ceiling(0.15, 60.0) == ceiling(0.15, 49.0)  # within limits
+    # At the time the rooms are due it is not hot, but neither is it let go cool while they are short.
+    assert ceiling(1.0, 46.0, before=0) == pytest.approx(52.0, abs=0.2)
+    assert ceiling(1.0, None, before=0) == pytest.approx(44.0, abs=0.2)

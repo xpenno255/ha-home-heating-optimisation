@@ -18,7 +18,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     if c.boiler:
         async_add_entities([GlobalComfortSwitch(c, "boiler", "comfort_enabled")])
         if c.gentle.cfg["mode"] != "off":
-            async_add_entities([GentleDeepCold(c)])
+            async_add_entities([GentleDeepCold(c), GentleNights(c)])
         async_add_entities(
             [
                 ControlSwitch(c, scope, key)
@@ -80,18 +80,17 @@ class GlobalComfortSwitch(ControlEntity, SwitchEntity):
         await self.change(False)
 
 
-class GentleDeepCold(SwitchEntity):
-    """Let gentle heating go over its usual water and power while a main room stays short."""
+class GentleSwitch(SwitchEntity):
+    """A choice within gentle heating that applies at once and is remembered."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_name = "Gentle heating deep cold"
-    _attr_icon = "mdi:snowflake-thermometer"
+    choice: str
 
     def __init__(self, controls):
         self.controls = controls
-        self.entity_id = f"switch.{DOMAIN}_gentle_heating_deep_cold"
-        self._attr_unique_id = f"{controls.entry.entry_id}:control:gentle:deep_cold"
+        self.entity_id = f"switch.{DOMAIN}_gentle_heating_{self.choice}"
+        self._attr_unique_id = f"{controls.entry.entry_id}:control:gentle:{self.choice}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, controls.entry.entry_id)},
             name=NAME,
@@ -106,13 +105,26 @@ class GentleDeepCold(SwitchEntity):
 
     @property
     def is_on(self):
-        return self.controls.gentle.deep_cold
-
-    async def change(self, value):
-        await self.controls.set_gentle_deep_cold(value)
+        return getattr(self.controls.gentle, self.choice)
 
     async def async_turn_on(self, **kwargs):
-        await self.change(True)
+        await getattr(self.controls, f"set_gentle_{self.choice}")(True)
 
     async def async_turn_off(self, **kwargs):
-        await self.change(False)
+        await getattr(self.controls, f"set_gentle_{self.choice}")(False)
+
+
+class GentleDeepCold(GentleSwitch):
+    """Let gentle heating go over its usual water and power while a main room stays short."""
+
+    _attr_name = "Gentle heating deep cold"
+    _attr_icon = "mdi:snowflake-thermometer"
+    choice = "deep_cold"
+
+
+class GentleNights(GentleSwitch):
+    """Let gentle heating hold the rooms through the night, not only warm them for the morning."""
+
+    _attr_name = "Gentle heating at night"
+    _attr_icon = "mdi:weather-night"
+    choice = "nights"

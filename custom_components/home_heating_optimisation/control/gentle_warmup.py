@@ -2,15 +2,16 @@
 
 A room's *pace* is the minutes it takes for each kelvin once its radiator is warm. It is kept
 apart for a start from cold (after the night) and one by day, when the water is already warm and
-the burns are mostly pauses. It is learnt from what happened, not from physics: 254 recorded
-warm-ups were predicted within 16 minutes by a plain pace and 18 by a heat balance.
+the burns are mostly pauses. It is learnt from what happened.
 
 Two things lengthen a warm-up that a pace alone does not show. In cold weather the room loses
-more while it warms; and the more radiators are open, the thinner the boiler's low power is
-spread and the cooler the water. Both are a bounded factor on the pace, with assumed sizes: too
-little gentle heating has been seen in the cold to learn them. So in weather clearly colder, or
-with clearly more radiators open, than a room has warmed up in twice before, the start is never
-later than the cautious rule used before anything was learnt.
+more while it warms, and its radiator has that to make up first: from cold, the Living room took
+15-21 minutes a kelvin at 6-10 C outside and 55-62 at 1-3 C (Dec 2026). And the more radiators
+are open, the thinner the boiler's power is spread. Both are a bounded factor on the pace. Its
+size differs from room to room, so a past warm-up counts for more the nearer its weather was to
+today's: a late one on a cold morning makes the next cold morning start earlier, not a mild one.
+In weather clearly colder, or with clearly more radiators open, than a room has warmed up in
+twice before, the start is never later than the cautious rule used before anything was learnt.
 
     lead = delay + pace x climb x factor + margin
 
@@ -39,12 +40,17 @@ class WarmupConfig:
     # The rule before anything is learnt: minutes, and minutes per kelvin.
     cautious_cold: tuple = (30.0, 60.0)
     cautious_warm: tuple = (40.0, 140.0)
-    # Assumed, not measured: 2 % for each degree under 8 C, 1 % for each kW open over 12.
+    # For each degree under 8 C, from cold and by day. The first is that of the main rooms on a
+    # simulated house fitted to twelve nights; the second, and 1 % for each kW open over 12, are
+    # assumed.
     outdoor_ref: float = 8.0
-    per_degree: float = 0.02
+    per_degree: tuple = (0.05, 0.02)
     kw_ref: float = 12.0
     per_kw: float = 0.01
-    factor: tuple = (0.85, 1.4)
+    factor: tuple = ((0.7, 2.2), (0.85, 1.4))
+    alike_degrees: float = 3.0  # a warm-up in weather this different counts for 0.6 of one alike...
+    alike_least: float = 0.1  # ...and never for less than this
+    late_degrees: float = 4.0  # a late one is made up for in weather this near to its own
     outdoor_unknown: float = 0.0  # plan for cold weather when there is no reading
     # Until a room has its own: the pace of its conventional warm-ups, which end 0.3 K short
     # of the target, so a quarter more to reach it. By day the 23-24 Dec 2026 trial took 100+.
@@ -82,6 +88,7 @@ class Warmth:
     lessons: dict = field(default_factory=dict)
     outdoor: float | None = None
     hot_water: tuple | None = None  # (from, to) of the charge under way or next
+    holding: dict = field(default_factory=dict)  # room_id -> see ``gentle_heat``
 
 
 @dataclass(frozen=True)
@@ -106,12 +113,33 @@ def _kind(cold):
     return "cold" if cold else "warm"
 
 
-def factor(outdoor, open_kw, cfg=CFG) -> float:
+def factor(outdoor, open_kw, cold=True, cfg=CFG) -> float:
     """How much longer than usual in this weather and with this much radiator open."""
     outdoor = cfg.outdoor_unknown if outdoor is None else outdoor
-    more = cfg.per_degree * (cfg.outdoor_ref - outdoor)
+    kind = 0 if cold else 1
+    more = math.exp(cfg.per_degree[kind] * (cfg.outdoor_ref - outdoor))
     more += cfg.per_kw * max(0.0, open_kw - cfg.kw_ref)
-    return round(min(cfg.factor[1], max(cfg.factor[0], 1 + more)), 3)
+    low, high = cfg.factor[kind]
+    return round(min(high, max(low, more)), 3)
+
+
+def pace_in(known, outdoor, now=None, cfg=CFG) -> float:
+    """The pace for this weather: the middle one of its warm-ups, the recent ones and those in
+    weather like it counting for most. ``now`` is a timestamp; None: that of the last of them."""
+    prior, events = known.get("prior", known["pace"]), known["events"]
+    if not events:
+        return known["pace"]
+    now = max(e["at"] for e in events) if now is None else now
+    values, votes = [prior] * cfg.prior_votes, [1.0] * cfg.prior_votes
+    for e in events:
+        days = max(0.0, now - e["at"]) / 86400
+        alike = math.exp(-(((e["outdoor"] - outdoor) / cfg.alike_degrees) ** 2) / 2)
+        values.append(e["pace"])
+        votes.append(0.5 ** (days / cfg.half_life_days) * max(cfg.alike_least, alike))
+    middle = weighted_median(values, votes)
+    if len(events) < 2:
+        middle = max(middle, prior)  # one quick warm-up does not shorten the next
+    return middle
 
 
 def seed(lessons, conventional, cfg=CFG) -> dict:
@@ -150,15 +178,18 @@ def _start(rise_at, heating, hot_water, cold):
 
 def plan_warmup(room_id, rise_at, climb, open_kw, cold, warmth: Warmth, cfg=CFG) -> WarmupPlan:
     known = _learnt(warmth.lessons, room_id, cold, cfg)
-    events, pace = known["events"], known["pace"]
-    if events and events[-1]["late"]:
-        # It was late last time: at once as slow as it proved then, whatever the median says.
-        pace = max(pace, min(events[-1]["pace"], pace * (1 + cfg.late_step)))
-    times = factor(warmth.outdoor, open_kw, cfg)
+    outdoor = cfg.outdoor_unknown if warmth.outdoor is None else warmth.outdoor
+    events, pace = known["events"], pace_in(known, outdoor, None, cfg)
+    near = [e for e in events if abs(e["outdoor"] - outdoor) <= cfg.late_degrees]
+    last = near[-1] if near else None
+    if last and last["late"]:
+        # It was late last time in such weather: at once as slow as it proved then, whatever the
+        # median says.
+        pace = max(pace, min(last["pace"], pace * (1 + cfg.late_step)))
+    times = factor(warmth.outdoor, open_kw, cold, cfg)
     climb = max(0.0, climb)
     minutes = cfg.delay[0 if cold else 1] + pace * climb * times if climb else 0.0
     lead = max(cfg.shortest, minutes + cfg.margin)
-    outdoor = cfg.outdoor_unknown if warmth.outdoor is None else warmth.outdoor
     alike = [
         e
         for e in events
@@ -169,7 +200,7 @@ def plan_warmup(room_id, rise_at, climb, open_kw, cold, warmth: Warmth, cfg=CFG)
     cautious = False
     if len(alike) < cfg.seen:
         base, per_k = cfg.cautious_cold if cold else cfg.cautious_warm
-        careful = (base + per_k * climb) * max(1.0, times)
+        careful = (base + per_k * climb) * min(1.4, max(1.0, times))
         cautious, lead = careful > lead, max(lead, careful)
     lead = min(cfg.longest, lead)
     start = _start(rise_at, lead, warmth.hot_water, cold)
@@ -302,7 +333,7 @@ def learn(lessons, room_id, climb: Climb, minutes, late, now, cfg=CFG):
     if plan.outdoor is None:
         return lessons, "outdoor_unknown"
     known = _learnt(lessons, room_id, plan.cold, cfg)
-    pace = known["pace"]
+    pace = pace_in(known, plan.outdoor, None, cfg)
     delay = cfg.delay[0 if plan.cold else 1]
     proved = max(0.0, minutes - delay) / risen / plan.factor
     if climb.crossed is None:
@@ -317,18 +348,23 @@ def learn(lessons, room_id, climb: Climb, minutes, late, now, cfg=CFG):
         "outdoor": plan.outdoor,
         "open_kw": plan.open_kw,
         "pace": round(proved, 1),
+        "factor": plan.factor,
         "late": late,
     }
     events = [*known["events"], event][-cfg.keep :]
     prior = known.get("prior", cfg.prior[0 if plan.cold else 1])
-    values = [prior] * cfg.prior_votes + [e["pace"] for e in events]
-    ages = [(now.timestamp() - e["at"]) / 86400 for e in events]
-    votes = [1.0] * cfg.prior_votes + [0.5 ** (max(0.0, a) / cfg.half_life_days) for a in ages]
-    middle = weighted_median(values, votes)
-    if len(events) < 2:
-        middle = max(middle, pace)  # one quick warm-up does not shorten the next
-    new = {"pace": round(middle, 1), "events": events, "prior": prior}
+    new = {"pace": pace, "events": events, "prior": prior}
+    new["pace"] = round(pace_in(new, plan.outdoor, now.timestamp(), cfg), 1)
     return {**lessons, room_id: {**lessons.get(room_id, {}), _kind(plan.cold): new}}, None
+
+
+def _as_now(e, cold, cfg=CFG) -> dict:
+    """An event from before 0.47.0, when the weather was taken to matter far less."""
+    if "factor" in e:
+        return e
+    then = 1 + 0.02 * (8.0 - e["outdoor"]) + 0.01 * max(0.0, e["open_kw"] - 12.0)
+    now = factor(e["outdoor"], e["open_kw"], cold, cfg)
+    return {**e, "pace": round(e["pace"] * min(1.4, max(0.85, then)) / now, 1), "factor": now}
 
 
 def usable(stored) -> dict:
@@ -353,11 +389,12 @@ def usable(stored) -> dict:
             if kind not in ("cold", "warm") or not isinstance(known, dict):
                 continue
             pace, prior, events = (known.get(k) for k in ("pace", "prior", "events"))
+            events = [e for e in events if event(e)] if isinstance(events, list) else []
             if number(pace, 0):
                 good[kind] = {
                     "pace": pace,
                     "prior": prior if number(prior, 0) else pace,
-                    "events": [e for e in events if event(e)] if isinstance(events, list) else [],
+                    "events": [_as_now(e, kind == "cold") for e in events],
                 }
         if good:
             out[room_id] = good

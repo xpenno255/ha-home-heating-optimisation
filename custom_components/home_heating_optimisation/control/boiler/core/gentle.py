@@ -69,6 +69,7 @@ class GentleConfig:
     hold_jump_k: float = 0.3  # less short by this at once is another room, or another target
     hold_every: timedelta = timedelta(minutes=5)  # a step of the aim, at the most
     hold_from_k: float = 0.25
+    hold_base_k: float = 0.1  # less will do up to the water that holds the rooms in this weather
     hold_over_target_k: float = 0.1
     hold_aim_per_k: float = 20.0
     hold_power_k: float = 0.2  # less short than this, the least power will do
@@ -91,6 +92,7 @@ class GentleConfig:
     # for more would have held up a third of all burns for a minute or more.
     ready_under_k: float = 6.0
     ready_wait: timedelta = timedelta(minutes=5)
+    boiler_relights_k: float = 10.0  # the boiler's own rule: not until its water is this far under
     min_pause: timedelta = timedelta(minutes=6)
     first_pause: timedelta = timedelta(minutes=10)  # until circulation has been seen to last
     max_pause: timedelta = timedelta(minutes=45)
@@ -154,6 +156,8 @@ class GentleDemand:
     warming_for: datetime | None = None  # the first of the rises of those that are short
     open_kw: float = 0.0  # rated, of every radiator open
     flowing: bool | None = None  # a radiator's valve reads open; None: not known
+    hold: float | None = None  # mean water that holds the main rooms in this weather
+    night: bool = False  # the night, with the rooms held through it: see ``gentle_step``
 
 
 @dataclass(frozen=True)
@@ -246,6 +250,7 @@ def _warming(
             demand.warming_worst,
             demand.warming_for or now,
             demand.open_kw,
+            demand.hold,
         )
     return warm_step(state.warm, reading, need, cfg.power_min, now, cfg.warm)
 
@@ -280,14 +285,21 @@ def _next_aim(state: GentleState, demand: GentleDemand, cfg: GentleConfig) -> fl
         move = cfg.aim_step
     elif demand.lead and demand.lead_short <= -0.1:
         move = -cfg.aim_step
-    highest = max(cfg.aim_max, _warmest(demand.behind or 0.0, cfg))
+    highest = max(cfg.aim_max, _warmest(demand.behind or 0.0, demand.hold, cfg))
     return max(cfg.aim_min, min(highest, state.aim + move))
 
 
-def _warmest(behind: float, cfg: GentleConfig) -> float:
-    """The aim that this shortfall asks for at the most."""
+def _base(hold: float | None, cfg: GentleConfig) -> float:
+    """The aim whose water holds the main rooms; no less than where aims begin."""
+    if hold is None:
+        return cfg.aim_start
+    return min(cfg.aim_max, max(cfg.aim_start, float(round(hold - cfg.hold_over_k))))
+
+
+def _warmest(behind: float, hold: float | None, cfg: GentleConfig) -> float:
+    """The aim that this shortfall asks for at the most, over the water that holds the rooms."""
     highest = cfg.deep_aim if cfg.deep_cold and behind >= cfg.deep_from_k else cfg.aim_max
-    asked = cfg.aim_start + round(cfg.hold_aim_per_k * (behind - cfg.hold_power_k))
+    asked = _base(hold, cfg) + round(cfg.hold_aim_per_k * max(0.0, behind - cfg.hold_power_k))
     return min(highest, asked)
 
 
@@ -310,17 +322,19 @@ def _hold(
         behind = state.behind + (behind - state.behind) * share
     aim, aimed_at = state.aim, state.aimed_at or now  # a new burn has just had its step
     if now - aimed_at >= cfg.hold_every:
-        warmest = _warmest(behind, cfg)
+        warmest, base = _warmest(behind, demand.hold, cfg), _base(demand.hold, cfg)
+        cooler = demand.hold is not None and aim < base
         if aim > cfg.aim_max and warmest <= aim - cfg.aim_step:
             aim = max(cfg.aim_max, aim - cfg.aim_step)
-        elif behind >= cfg.hold_from_k:
+        elif behind >= cfg.hold_from_k or (behind >= cfg.hold_base_k and cooler):
             aim = max(aim, min(warmest, aim + cfg.aim_step))
         elif behind < -cfg.hold_over_target_k:
             aim = min(aim, max(cfg.aim_start, aim - cfg.aim_step))
         if aim != state.aim:
             aimed_at = now
     power = cfg.power_min
-    if behind >= cfg.hold_power_k and now - lit_at >= cfg.hold_power_after:
+    short = cfg.hold_power_k if demand.hold is None else cfg.hold_base_k
+    if behind >= short and now - lit_at >= cfg.hold_power_after:
         exact = power + cfg.hold_power_per_k * (aim + cfg.hold_over_k - reading.mean)
         most = cfg.deep_power if aim > cfg.aim_max else cfg.power_max
         power = stepped(exact, state.power, cfg.power_step, power, most)
@@ -360,7 +374,7 @@ def gentle_step(
         taken = _still_taken(state, reading)
         heard = taken and (state.call_heard or bool(reading.call))
         state = replace(state, valve_taken=taken, call_heard=heard)
-    call = reading.call  # as heard
+    call, open_heard = reading.call, reading.valve  # as heard
     reading = with_valve(state, reading)
     if state.aim > cfg.aim_max and not cfg.deep_cold:  # no longer allowed
         state = replace(state, aim=cfg.aim_max, power=min(state.power, cfg.power_max))
@@ -434,8 +448,17 @@ def gentle_step(
 
     if state.phase == BURN and reading.flame:
         state = replace(state, last_burn_at=now)
+    rising = demand.warming_worst is not None
+    if demand.night and rising and not (state.cold_at and now - state.cold_at <= cfg.cold_for):
+        # Held through the night, the radiators are not cold, but the morning's climb is the same.
+        state = replace(state, cold_at=now, warm=WarmStart())
+    was_warm = state.warm.on
     state = replace(state, warm=_warming(state, reading, demand, now, cfg))
     warm = state.warm.on
+    if was_warm and not warm:
+        # On from here with the water that holds the rooms, not with what yesterday ended on.
+        aim = max(aim, _base(demand.hold, cfg))
+        state = replace(state, aim=aim)
     asked, power = fire_target(aim, cfg), state.power
     if warm:
         asked, power = state.warm.target, state.warm.power
@@ -502,7 +525,8 @@ def gentle_step(
             short = state.short_burns + 1 if brief else 0
             if warm and short >= cfg.warm.stops_most:
                 # The radiators take less than it gives: ordinary burns and pauses from here.
-                state, warm, short = replace(state, warm=replace(state.warm.off(), over=True)), 0, 0
+                ended = replace(state.warm.off(), over=True, over_kw=demand.open_kw)
+                state, warm, short = replace(state, warm=ended), 0, 0
             if short >= 3:
                 return stay(fault=SHORT_BURNS, short_burns=short)
             if not reading.call:
@@ -528,7 +552,11 @@ def gentle_step(
         full = mean >= aim + cfg.band_k
         if flame and circulating and full and now - lit_at >= cfg.min_burn and not warm:
             return go(PAUSE, "water_reached_band_top", short_burns=0, pauses=state.pauses + 1)
-        if held("no_light", state.ready and reading.call and not flame, 900):
+        # With hot water left by a warm-up, and little radiator open, it may not light for long:
+        # no fault yet if that water is known to go through a radiator.
+        unlit = state.ready and bool(reading.call) and not flame
+        hot = reading.flow > target - cfg.boiler_relights_k and open_heard and demand.flowing
+        if held("no_light", unlit and not hot, 900) or held("no_light_hot", unlit, 2700):
             return stay(fault=NO_LIGHT)
         if held("no_call", not reading.call, 900):
             return stay(fault=NO_CALL)
@@ -546,6 +574,8 @@ def gentle_step(
         # The warm-up itself may begin a little after the burn, so only the cold is noted here.
         # The night's short conventional burns do not count: the first burn after it is one too.
         from_cold = state.from_rest or rested(state, now, cfg)
+        # One that only holds the rooms at night is not the start of the morning's warm-up.
+        from_cold = from_cold and (rising or not demand.night)
         if demand.wanted and (from_cold or warm or not circulating or mean < aim):
             event = "burn_from_cold" if from_cold else "rooms_need_heat"
             if from_cold:

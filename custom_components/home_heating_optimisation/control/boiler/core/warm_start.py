@@ -5,12 +5,15 @@ allowed until the water is hot, and then as much as holds it there: one long bur
 boiler that stops and starts loses the time a warm-up does not have. The water is held under a
 *ceiling* (mean of flow and return) that comes down
 
-- as the main rooms arrive, counting the heat that is on its way to them already;
-- towards the time they are due, so the radiators have cooled by then, whatever the rooms say;
+- as the main rooms arrive, counting the heat that is on its way to them already, down to the
+  water that will hold them there in this weather;
+- towards the time they are due, as far as they are on course to be there by then, so that the
+  radiators are no hotter than they need to be when people get up;
 - as the return nears the temperature above which it no longer condenses.
 
 It is over once the rooms are there, or when the least the boiler can give is more than the
-radiators take and the water creeps up all the same. Gentle burns and pauses then go on from there.
+radiators take and the water creeps up all the same. Gentle burns and pauses then go on from there,
+unless clearly more radiator opens: a small room may start to warm well before the big one.
 
 The figures come from a contest of designs on a simulated house, fitted to four mornings of
 December 2026, and were tried on some hundreds of random mornings; none of them is delicate.
@@ -32,6 +35,13 @@ class WarmStartConfig:
     low: float = 46.0
     near_k: float = 0.25
     wide_k: float = 1.0
+    # With the water that holds the rooms known, that and no less is where it ends, so it may
+    # stay hot for longer: until they are this near.
+    hold_near_k: float = 0.1
+    hold_wide_k: float = 0.6
+    hold_over: float = 1.0  # over the water that would only hold them
+    hold_range: tuple = (40.0, 50.0)
+    late_most: float = 52.0  # once people are up
     # By this long before the rooms are due it is down to ``finish``, over the time before that.
     finish: float = 44.0
     finish_early: timedelta = timedelta(minutes=10)
@@ -50,6 +60,7 @@ class WarmStartConfig:
     again_k: float = 0.45  # a room this far short again has it all back
     too_much_k: float = 3.0  # over the ceiling at the least power...
     too_much_for: timedelta = timedelta(minutes=10)  # ...and not falling
+    more_kw: float = 3.0  # rated, opened since: it may take it after all
     # Fewer commands: the power moves in steps, the flow target by no less than this.
     power_step: float = 5.0
     target_step: float = 1.5
@@ -69,6 +80,7 @@ class WarmNeed:
     worst: float  # the one furthest short
     due: datetime  # the first of their rises
     open_kw: float  # rated, of every radiator open
+    hold: float | None = None  # the water that holds the main rooms at their targets
 
 
 @dataclass(frozen=True)
@@ -76,7 +88,8 @@ class WarmStart:
     average: float | None = None  # of the shortfall
     looked_at: datetime | None = None
     there: bool = False  # the rooms have arrived
-    over: bool = False  # the least power was too much: not again in this warm-up
+    over: bool = False  # the least power was too much...
+    over_kw: float = 0.0  # ...for this much radiator
     much_since: datetime | None = None  # over the ceiling at the least power
     much_mean: float = 0.0  # the water then
     much_at: datetime | None = None  # when it was last so
@@ -121,13 +134,24 @@ def warm_step(
     warm = replace(warm, average=average, looked_at=now)
     there = need.worst < cfg.again_k if warm.there else need.worst <= cfg.there_k
     warm = replace(warm, there=there)
+    if warm.over and need.open_kw >= warm.over_kw + cfg.more_kw:
+        warm = replace(warm, over=False)
     if warm.over or there:
         return warm.off()
 
     left = gap - cfg.ahead * max(0.0, average - gap)
-    ceiling = cfg.low + (cfg.hot - cfg.low) * max(0.0, min(1.0, (left - cfg.near_k) / cfg.wide_k))
     before = max(0.0, min(1.0, (need.due - cfg.finish_early - now) / cfg.ease))
-    ceiling = min(ceiling, cfg.finish + (cfg.hot - cfg.finish) * before)
+    if need.hold is None:
+        behind = max(0.0, min(1.0, (left - cfg.near_k) / cfg.wide_k))
+        ceiling = cfg.low + (cfg.hot - cfg.low) * behind
+        ceiling = min(ceiling, cfg.finish + (cfg.hot - cfg.finish) * before)
+    else:
+        low, high = cfg.hold_range
+        low = max(low, min(high, need.hold + cfg.hold_over))
+        behind = max(0.0, min(1.0, (left - cfg.hold_near_k) / cfg.hold_wide_k))
+        ceiling = low + (cfg.hot - low) * behind
+        if before < 1:
+            ceiling = min(ceiling, max(low, cfg.late_most) + (cfg.hot - cfg.late_most) * before)
     ceiling -= cfg.return_k * max(0.0, reading.ret - cfg.return_ease)
 
     mean = reading.mean
@@ -137,7 +161,7 @@ def warm_step(
             warm = replace(warm, much_since=now, much_mean=mean)
         elif now - warm.much_since >= cfg.too_much_for:
             if mean > warm.much_mean - 0.5:
-                return replace(warm, over=True).off()
+                return replace(warm, over=True, over_kw=need.open_kw).off()
             warm = replace(warm, much_since=now, much_mean=mean)
         warm = replace(warm, much_at=now)
     elif warm.much_at is not None:

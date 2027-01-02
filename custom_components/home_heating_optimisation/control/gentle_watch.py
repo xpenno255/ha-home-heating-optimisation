@@ -10,6 +10,9 @@ night, a missing reading, the boiler not in auto, this timer failing) that value
 conventional strategy simply has the boiler and the rooms. A fault ends it until someone
 chooses ``active`` again.
 
+With ``nights`` on it also steers through the night and for rooms outside their operating window,
+which are then held at their scheduled temperature as it is.
+
 *Shadow*: nothing is sent. The conventional strategy is running the boiler, so the flame, the
 call and the pump do not follow the plan. They are imagined to (a planned burn has its flame, an
 open room keeps the call and the pump on) while every temperature is the real one. So the shadow
@@ -33,9 +36,10 @@ from ..dhw.policy import dhw_config, planned_target, read_allowed, read_mode
 from .boiler.const import CONF_CYLINDER_TEMP_ENTITY
 from .boiler.core.gentle import BURN, HOT_WATER, NO_READINGS, REST, GentleReading
 from .gentle_boiler import BoilerHold, StoredLimit
+from .gentle_heat import Look, follow_level, usable_holding
 from .gentle_house import house_step, initial_house
 from .gentle_policy import gentle_config, house_config, is_night
-from .gentle_rooms import SHUT, GentleRoom, GentleRoomsState
+from .gentle_rooms import SHUT, WELL_OPEN, GentleRoom, GentleRoomsState
 from .gentle_warmup import RoomNow, Warmth, follow, learn, seed, usable
 from .gentle_water import (
     WaterReading,
@@ -66,6 +70,11 @@ PLAN_FRESH = timedelta(seconds=90)
 CONTROLLED = ("active", "preheat")
 # A run that begins this soon after the last is a reheat: it says little of a whole one.
 REHEAT_WITHIN = timedelta(minutes=60)
+# At night the boiler is normal control's from this long before hot water is due, so that a burn
+# has ended, until it is heard to have begun or for this long. Not with the cylinder this warm.
+CHARGE_BEFORE, CHARGE_UNHEARD = timedelta(minutes=10), timedelta(minutes=25)
+CHARGE_UNDER_K = 3.0
+NO_ROOMS = "HHO is running none of the rooms"
 
 
 class GentleWatch:
@@ -79,6 +88,7 @@ class GentleWatch:
         self.cold_at = None  # and the warm-up from cold, when it began
         self.mode = "shadow"
         self.deep_cold = False  # whether deep cold may have warmer water and more power
+        self.nights = False  # whether the rooms are held through the night too
         self.fault = None
         self.boiler = None
         self.stored = StoredLimit(
@@ -93,6 +103,7 @@ class GentleWatch:
         self._had_boiler = False, None  # and the flow target asked for hot water
         self._ways = {}  # room_id -> open, low or left, as last carried out
         self.lessons = {}  # what each room's warm-ups have taught
+        self.holding = {}  # how warm the water must be to hold each main room: ``gentle_heat``
         self.last_warmups = {}  # room_id -> how its last one went
         self.water = None  # the hot water run, in either mode
         self.water_lessons = []
@@ -110,6 +121,9 @@ class GentleWatch:
         self.status = "off"
         self.error = self.blocked = None
         self._climbs, self._since = {}, None
+        self._looks = {}
+        self._holding_now = False  # ``nights``, but for the minutes before hot water
+        self._taken = {}  # room_id -> until when a warm-up begun has it
         self._missing_since = self._back_since = self._stepped_at = None
 
     @property
@@ -149,6 +163,7 @@ class GentleWatch:
             self.last_burn_at = self.cold_at
         self.aim = float(aim) if isinstance(aim, (int, float)) else None
         self.lessons = usable(memory.get("warmups"))
+        self.holding = usable_holding(memory.get("holding"))
         water = memory.get("water")
         water = water if isinstance(water, dict) else {}
         self.water = restore(water.get("run"), dt_util.utcnow())
@@ -191,6 +206,15 @@ class GentleWatch:
 
     def room_target(self, room_id) -> tuple[bool, float | None]:
         return (True, self.plan.told.get(room_id)) if self.steering else (False, None)
+
+    def room_held(self, room_id) -> bool:
+        """Whether a room outside its operating window is gentle heating's all the same."""
+        until = self._taken.get(room_id)
+        warming = until is not None and dt_util.utcnow() < until
+        # With a window open in every room there is none to run, but that is the windows' doing:
+        # let go for it, the room would be taken up again at the next look.
+        idle = self.mode == "active" and self.blocked == NO_ROOMS
+        return (self.steering or idle) and (self._holding_now or warming)
 
     def _keep_water(self):
         """Save what a restart needs of the run as soon as it changes, not at the next phase."""
@@ -303,6 +327,8 @@ class GentleWatch:
                 ours = ours or d.state == "shadow"
             climate = self.controls.reading(c._config.get("primary_climate"))
             valve = climate.attributes.get("heat_demand") if climate else None
+            outside = d.state == "outside_window" or not d.time_window_active
+            held = outside and self._holding_now and d.schedule_setpoint is not None
             rooms.append(
                 GentleRoom(
                     room_id,
@@ -320,7 +346,8 @@ class GentleWatch:
                     main=room_id in cfg["main_rooms"],
                     comfort=room_id in cfg["comfort_rooms"],
                     circulation=room_id == cfg["circulation_room"],
-                    early=d.state == "outside_window" or not d.time_window_active,
+                    early=outside and not held,
+                    night=d.schedule_setpoint if held else None,
                     close_at_level=room_id in cfg["close_at_level_rooms"],
                     starts_alone=room_id in cfg["starts_alone_rooms"],
                 )
@@ -435,6 +462,27 @@ class GentleWatch:
             told["radiators_back_by"] = run.ends_by.isoformat()
         self.controls.journal_event("gentle", "boiler", told)
 
+    def _charge_due(self, now) -> bool:
+        """Hot water is about to begin, or should have and has not been heard to. Normal control
+        has the boiler meanwhile, for its water is hot enough for a cylinder heated unheard."""
+        optimum = getattr(self.controls.heating, "optimum", None)
+        charge = optimum.next_charge(now) if optimum else None
+        if charge is None or self.water is not None:
+            return False
+        if not charge[0] - CHARGE_BEFORE <= now < charge[0] + CHARGE_UNHEARD:
+            return False
+        if self.water_ended and self.water_ended >= charge[0] - CHARGE_BEFORE:
+            return False  # it has been
+        data = self.controls.boiler.data
+        goal = planned_target(
+            dhw_config(self.controls.heating.config),
+            dt_util.as_local(charge[0]),
+            data.cylinder_target if data else None,
+        )
+        entity = self.controls.config["boiler"]["config"].get(CONF_CYLINDER_TEMP_ENTITY)
+        tank = self._number(entity, now, "°C", None)
+        return None in (tank, goal) or goal - tank >= CHARGE_UNDER_K
+
     def _next_charge(self, optimum, now):
         """(from, to) of the hot water run under way or next, as long as it will really take."""
         run, tank = self.water, None
@@ -525,6 +573,8 @@ class GentleWatch:
         house = house_config(cfg, self.deep_cold)
         active = self.mode == "active"
         self.reading = real = self._read(cfg, now)
+        night = is_night(cfg, dt_util.as_local(now))
+        self._holding_now = self.nights and not (night and self._charge_due(now))
         self.rooms = self._rooms(cfg, now)
         real = self._follow_water(real, now, house.water)
         # Whether the radiators are cold depends on real burns, not on imagined ones.
@@ -537,7 +587,7 @@ class GentleWatch:
         if active and (why := self._block(cfg)):
             return self._let_go("waiting", why)
         if active and self.rooms and not any(r.controllable for r in self.rooms):
-            return self._let_go("waiting", "HHO is running none of the rooms")
+            return self._let_go("waiting", NO_ROOMS)
         if active and self.boiler and self.boiler.held and self.boiler.refused(now):
             return self._failed("boiler_commands_refused")
         reading = real
@@ -570,15 +620,18 @@ class GentleWatch:
             self.rooms,
             now,
             house,
-            heating_allowed=not is_night(cfg, dt_util.as_local(now)),
+            heating_allowed=self._holding_now or not night,
             warmth=self._warmth(now),
             water=self.water,
             more_power=not self.controls.boiler.data.manual_hold_active
             if self.controls.boiler.data
             else False,
+            night=self._holding_now and night,
         )
         warmed = self.state.boiler.warm.on
         self.state, self.water = self.plan.state, self.plan.water
+        self._taken = {k: at for k, at in self._taken.items() if now < at}
+        self._taken |= self.state.rooms.warmups
         if self.plan.water_flow is not None or self._warm_power():
             self._extra_at = now
         self._keep_water()
@@ -588,6 +641,7 @@ class GentleWatch:
         if active:
             self.aim, self.cold_at = self.state.boiler.aim, self.state.boiler.cold_at
             self._learn(now)
+            self._learn_holding(now)
         warm = self.state.boiler.warm
         if warm.on != warmed and self.status == phase:
             self._journal(
@@ -614,7 +668,29 @@ class GentleWatch:
         if paces:
             self.lessons = seed(self.lessons, paces)
         outdoor = optimum.outdoor_now() if optimum else None
-        return Warmth(self.lessons, outdoor, self._next_charge(optimum, now))
+        self._outdoor = outdoor
+        return Warmth(self.lessons, outdoor, self._next_charge(optimum, now), self.holding)
+
+    def _learn_holding(self, now):
+        """How warm the water was while a main room stayed level with its radiator open. By day the
+        sun may have held it."""
+        sun, real = self.hass.states.get("sun.sun"), self.reading
+        known = real.complete and self._outdoor is not None
+        going = known and real.circulating and not real.hot_water
+        dark = sun is None or sun.state == "below_horizon"
+        for room in self.rooms:
+            looks = self._looks.get(room.room_id, ())
+            if not room.main or looks and now - looks[-1].at < timedelta(seconds=55):
+                continue
+            opened = room.room_id in self.state.rooms.opened and not room.window
+            steady = going and dark and opened and (room.valve or 0.0) >= WELL_OPEN
+            look = None
+            if steady and room.controllable and room.air is not None:
+                look = Look(now, room.air, real.mean, self._outdoor)
+            before = self.holding.get(room.room_id)
+            self._looks[room.room_id], new = follow_level(looks, look, before)
+            if new is not None and new != before:
+                self.holding = {**self.holding, room.room_id: new}
 
     def _learn(self, now):
         """Follow the warm-ups under way, and learn from each that ends."""
@@ -880,6 +956,9 @@ class GentleWatch:
             "waiting_for_radiators": boiler.phase == BURN and not boiler.ready,
             "deep_cold": self._deep_report(boiler, house_config(cfg).boiler),
             "warm_up_power": self._warm_report(boiler.warm),
+            "nights": "held" if self.nights else "normal_control",
+            # Mean of flow and return that holds the main rooms in this weather.
+            "holding_water": demand.hold,
             "cycle": boiler.cycle,
             "led_by": names.get(demand.lead),
             "rooms": {
@@ -891,7 +970,7 @@ class GentleWatch:
                     else "leave",
                     "tell_evohome": self.plan.told.get(r.room_id),
                     "air": r.air,
-                    "target": r.target,
+                    "target": r.goal,
                     "level": house.levels.get(r.room_id),
                     "valve_now": None if r.valve is None else round(r.valve * 100),
                     "warming_for": house.warmups[r.room_id].isoformat()

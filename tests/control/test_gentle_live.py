@@ -12,11 +12,13 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
 from custom_components.home_heating_optimisation.const import DOMAIN, effective_config
+from custom_components.home_heating_optimisation.control import gentle_watch
 from custom_components.home_heating_optimisation.control.gentle_boiler import (
     BoilerHold,
     StoredLimit,
 )
 from custom_components.home_heating_optimisation.control.gentle_policy import only_live_changed
+from custom_components.home_heating_optimisation.control.gentle_water import WaterReading
 from custom_components.home_heating_optimisation.control.migration import handover
 from tests.control.test_gentle_watch import boiler, gentle, running, tick  # noqa: F401
 from tests.control.test_runtime import controlled as controlled  # noqa: F401
@@ -24,6 +26,7 @@ from tests.control.test_runtime import controlled as controlled  # noqa: F401
 CAP, FLOW = "number.cap", "number.flow_setpoint"
 MODE = "select.home_heating_optimisation_gentle_heating_mode"
 DEEP = "switch.home_heating_optimisation_gentle_heating_deep_cold"
+NIGHTS = "switch.home_heating_optimisation_gentle_heating_nights"
 
 
 @pytest.fixture
@@ -280,6 +283,164 @@ async def test_a_room_set_by_hand_is_not_touched(hass, live):
     await live.look()
     assert live.gentle.status == "waiting" and "none of the rooms" in live.gentle.blocked
     assert not live.gentle.boiler.held or live.sent(CAP) == [60.0]
+
+
+async def test_switched_on_it_holds_the_rooms_at_night_at_their_scheduled_temperature(
+    hass, live, freezer, monkeypatch
+):
+    assert hass.states.get(NIGHTS).state == "off"
+    room = live.controls.rooms["study"]
+    monkeypatch.setitem(room._config, "time_window_enabled", True)
+    freezer.move_to("2026-12-24 08:00:00+00:00")  # midnight
+    await live.controls.refresh()
+    assert not room.data.time_window_active and room.data.air_setpoint > 20.0
+    assert await live.look() == "rest" and live.gentle.boiler_target() is None
+
+    await hass.services.async_call("switch", "turn_on", {"entity_id": NIGHTS}, blocking=True)
+    await live.look()  # the night is over for it
+    assert await live.look() == "burn"
+    assert live.gentle.boiler_target() == 50.0 and room.data.state == "active"
+    steered = live.gentle.rooms[0]
+    assert (steered.night, steered.early) == (room.data.schedule_setpoint, False)
+    assert live.gentle.state.rooms.levels["study"] == 20.0  # without the correction it has by day
+    report = live.gentle.report()
+    assert report["nights"] == "held" and report["rooms"]["Living room"]["target"] == 20.0
+
+    # It is remembered, and off is off at once.
+    await hass.config_entries.async_reload(live.entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(NIGHTS).state == "on"
+    controls = live.entry.runtime_data.controls
+    assert controls.gentle.nights and controls.settings.get("gentle_nights") is True
+    await hass.services.async_call("switch", "turn_off", {"entity_id": NIGHTS}, blocking=True)
+    assert not controls.gentle.nights and hass.states.get(NIGHTS).state == "off"
+
+
+@pytest.fixture
+async def at_night(hass, live, freezer, monkeypatch):
+    """Midnight, outside the room's operating window, with a thermostat that obeys."""
+    room, sent = live.controls.rooms["study"], []
+
+    def thermostat(**changes):
+        old = hass.states.get("climate.study").attributes
+        hass.states.async_set("climate.study", "auto", {**old, **changes}, force_update=True)
+
+    async def obey(call):
+        sent.append(call.data.get("setpoint", call.data["mode"]))
+        thermostat(temperature=call.data.get("setpoint", 20))
+
+    hass.services.async_register("ramses_cc", "set_zone_mode", obey)
+    monkeypatch.setitem(room._config, "time_window_enabled", True)
+    freezer.move_to("2026-12-24 08:00:00+00:00")
+    await live.controls.refresh()
+    assert not room.data.time_window_active
+
+    async def go(minutes, air):
+        """Looks every 10 s with fresh sensors; the states the room was in."""
+        states = []
+        for n in range(minutes * 6):
+            thermostat(current_temperature=air)
+            for entity, value, more in (
+                ("sensor.air", air, {"unit_of_measurement": "°C"}),
+                ("climate.cloud", "auto", {"status": {"setpoints": {"this_sp_temp": 20}}}),
+            ):
+                hass.states.async_set(entity, value, more, force_update=True)
+            on = (live.gentle.boiler_target() or 0) > 40
+            await live.look(10, flame=on, power=31.0 if on else 0.0)
+            if n % 12 == 11:
+                await room.async_refresh()
+                live.radiators()
+            states.append(room.data.state)
+        return states
+
+    return SimpleNamespace(room=room, sent=sent, thermostat=thermostat, go=go)
+
+
+@pytest.mark.parametrize("held", ["nights", "warm_up"])
+async def test_an_open_window_outside_the_operating_window_is_acted_on_once(
+    hass, live, at_night, monkeypatch, held
+):
+    """It was told 10 C and its schedule in turn, every 10 s."""
+    if held == "nights":
+        await live.controls.set_gentle_nights(True)
+    else:
+        rise, rooms = dt_util.utcnow() + timedelta(hours=1.1), live.gentle._rooms
+        rising = {"scheduled": 20.0, "next_scheduled": 21.5, "next_at": rise}
+        live.gentle._rooms = lambda *a: [replace(r, **rising) for r in rooms(*a)]
+    monkeypatch.setattr(at_night.room, "_any_on", lambda ids: True)
+    states = await at_night.go(60, 18.0)
+    assert set(states[90:]) == {"window_open"}
+    assert at_night.sent.count(10.0) <= 2 and len(at_night.sent) < 8
+    assert live.gentle.fault is None
+
+
+async def test_a_room_turned_up_by_hand_at_night_gets_heat(hass, live, at_night):
+    await live.controls.set_gentle_nights(True)
+    await at_night.go(15, 20.2)  # warm enough: gentle heating tells it nothing
+    assert live.gentle.plan.told == {} and live.gentle.steering
+    at_night.sent.clear()
+    at_night.thermostat(temperature=23, heat_demand=1.0)
+    states = await at_night.go(20, 20.2)
+    assert set(states[30:]) == {"manual"} and at_night.sent == []
+    # The only room there is, so normal control has the boiler.
+    assert live.gentle.status == "waiting" and live.gentle.boiler_target() is None
+
+
+@pytest.mark.parametrize(("tank", "rests"), [(35, True), (49, False)])
+async def test_normal_control_has_the_boiler_when_hot_water_is_due_at_night(
+    hass, live, at_night, monkeypatch, tank, rests
+):
+    """Or a valve that is not heard to open would leave the cylinder with cool water."""
+    await live.controls.set_gentle_nights(True)
+    due = dt_util.utcnow() + timedelta(minutes=30)
+    optimum = live.gentle.controls.heating.optimum
+    monkeypatch.setattr(optimum, "next_charge", lambda now: (due, due + timedelta(minutes=50)))
+    monkeypatch.setattr(
+        live.gentle, "_read_water", lambda real, now: WaterReading(False, None, None)
+    )
+    monkeypatch.setattr(gentle_watch, "planned_target", lambda *_: 50.0)
+    number = live.gentle._number
+
+    def cylinder(entity, *args):
+        return float(tank) if entity == "sensor.cylinder" else number(entity, *args)
+
+    monkeypatch.setattr(live.gentle, "_number", cylinder)
+    seen = {}
+    for _ in range(70):
+        await at_night.go(1, 20.3)
+        seen[round((dt_util.utcnow() - due).total_seconds() / 60)] = live.gentle.status
+    assert seen[-15] != "rest" and seen[30] != "rest"  # it never came: on as before
+    assert {seen[m] for m in range(0, 24)} == ({"rest"} if rests else {"idle"})
+
+
+async def test_it_learns_how_warm_the_water_must_be_from_a_room_that_stays_level(hass, live):
+    live.gentle.controls.heating.optimum.outdoor_now = lambda: 2.0
+    hass.states.async_set("sun.sun", "above_horizon")
+    rooms = live.gentle._rooms
+
+    def level(cfg, now):
+        """Its radiator well open, and its temperature as it is."""
+        return [replace(r, valve=1.0) for r in rooms(cfg, now)]
+
+    live.gentle._rooms = level
+    await live.burn()
+
+    async def hour():
+        for _ in range(61):
+            await live.look(60, flame=True, flow=39.0, ret=35.0, power=31.0)
+            assert live.gentle.status == "burn"
+
+    await hour()
+    assert live.gentle.holding == {}  # the sun may have helped
+    hass.states.async_set("sun.sun", "below_horizon")
+    await hour()
+    learnt = live.gentle.holding["study"]
+    assert 2.0 < learnt < 2.6 and live.gentle._warmth(dt_util.utcnow()).holding == {"study": learnt}
+    assert live.gentle.report()["holding_water"] > 35
+    live.controls.gentle_remember()
+    live.gentle.holding = {}
+    live.gentle.restore(live.controls.settings.get("gentle_memory"))
+    assert live.gentle.holding == {"study": learnt}
 
 
 async def test_stopping_puts_the_limit_back_and_a_restart_goes_on(hass, live):

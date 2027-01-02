@@ -980,3 +980,38 @@ def test_zone_lagging_after_downward_switchpoint_is_not_manual():
         19.0, 16.0, previous_schedule_setpoint=19.0, schedule_changed_at=T0 - timedelta(hours=2)
     )
     assert decide(inputs(memory=held(19.2, minutes_ago=70), zone=old)).state is State.MANUAL
+
+
+# --- held by gentle heating outside the operating window ---------------------------------
+
+
+def test_held_by_gentle_heating_at_night_hands_and_windows_count_as_by_day():
+    night = {"within_time_window": False, "gentle_holds": True}
+    at_schedule, by_hand = ZoneState(19.0, 19.0), ZoneState(23.0, 19.0)
+    opened = OverrideMemory(window_open_since=T0 - timedelta(hours=1))
+    for told in (None, 21.5):  # whether or not it has a target for the radiator just now
+        kw = night | {"gentle_setpoint": told}
+        assert decide(inputs(**kw, zone=by_hand)).state is State.MANUAL
+        d = decide(inputs(**kw, zone=at_schedule, memory=opened, any_window_open=True))
+        assert d.state is State.WINDOW_OPEN and d.action is Action.WRITE
+    # Told nothing, it is at its schedule, without the correction it has by day.
+    d = decide(inputs(**night, zone=at_schedule))
+    assert (d.state, d.action) == (State.OUTSIDE_WINDOW, Action.NONE)
+    d = decide(inputs(**night, zone=ZoneState(19.5, 19.0), memory=held()))
+    assert (d.state, d.action) == (State.OUTSIDE_WINDOW, Action.RELEASE)
+    # Left alone otherwise, as ever.
+    d = decide(inputs(within_time_window=False, zone=by_hand))
+    assert (d.state, d.action) == (State.OUTSIDE_WINDOW, Action.NONE)
+
+
+def test_a_hold_that_is_over_at_night_goes_back_to_the_schedule_once():
+    night = {"within_time_window": False, "gentle_holds": True, "zone": ZoneState(23.0, 19.0)}
+    hold = OverrideMemory(
+        manual_detected_at=T0 - timedelta(hours=9),
+        manual_release_at=T0 - timedelta(minutes=1),
+        manual_setpoint=23.0,
+    )
+    d = decide(inputs(**night, memory=hold))
+    assert d.action is Action.RELEASE and d.memory.manual_detected_at is None
+    # Not heard to have arrived, it is a new hold and not a command at every look.
+    assert decide(inputs(**night, memory=d.memory)).state is State.MANUAL

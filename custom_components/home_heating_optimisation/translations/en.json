@@ -476,7 +476,7 @@
           "night_to": "Night ends",
           "power_min": "Boiler power for gentle burns (%)",
           "cold_power": "Highest power, for a warm-up from cold (%)",
-          "warm_finish": "Water to ease the radiators down to before a warm-up ends, mean of flow and return (\u00b0C)",
+          "warm_finish": "Water to ease the radiators down to while the outdoor temperature is not known, mean of flow and return (\u00b0C)",
           "warm_finish_minutes": "Minutes before the rooms are due that they are down to it",
           "normal_power": "Power limit to put back for normal control (%)",
           "aim_start": "Water temperature to begin with, mean of flow and return (\u00b0C)",
