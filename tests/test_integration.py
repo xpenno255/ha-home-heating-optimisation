@@ -129,6 +129,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
     config["dhw_boiler"] = {"anticycle_enabled": True, "anticycle_entity": "number.burn"}
     config["scorecard"] = {"globe_entity": "sensor.globe", "globe_room": "study"}
     config["away"] = {"enabled": True, "people": ["person.a"], "first_k": 0.5}
+    config["realfeel"] = {"sensor": "sensor.feels_like", "max_points": 20}
     config["sensor_watch"] = {"sensor_watch_enabled": True, "sensor_stale_minutes": 240}
     config["gentle"] = {"mode": "shadow", "main_rooms": ["study"]}
     entry = await setup(hass, config)
@@ -153,6 +154,7 @@ async def test_saving_the_mapping_keeps_the_other_sections(hass, config, sources
         "dhw_boiler",
         "scorecard",
         "away",
+        "realfeel",
         "sensor_watch",
         "gentle",
     ):
@@ -190,6 +192,25 @@ async def test_away_options_are_validated_and_saved(hass, config, sources):
     saved = effective_config(entry)["away"]
     assert saved["enabled"] is True and saved["people"] == ["person.a"]
     assert saved["work_zones"] == ["zone.office"] and saved["deep_k"] == 1.0
+
+
+async def test_realfeel_options_are_saved_and_can_be_cleared(hass, config, sources):
+    entry = await setup(hass, config)
+
+    async def submit(values):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "realfeel"}
+        )
+        assert result["step_id"] == "realfeel"
+        result = await hass.config_entries.options.async_configure(result["flow_id"], values)
+        assert result["type"] == "create_entry"
+        await hass.async_block_till_done()
+        return effective_config(entry)["realfeel"]
+
+    chosen = {"sensor": "sensor.feels_like", "max_points": 30}
+    assert await submit(chosen) == chosen
+    assert await submit({"max_points": 30}) == {"sensor": "", "max_points": 30}
 
 
 async def test_unload_stops_updates_and_reload_preserves_ids(hass, config, sources):

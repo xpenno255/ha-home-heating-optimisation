@@ -27,6 +27,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from ...optimum.model import last_switchpoint, next_switchpoints, setpoint_at
 from ..at_home import saturday_week
+from ..realfeel import extra_share
 from .const import (
     ACTUATOR_CALL_TIMEOUT,
     AFTERNOON_END,
@@ -51,6 +52,7 @@ from .const import (
     CONF_OVERRIDE_DURATION,
     CONF_PREHEAT_RELEASE,
     CONF_PRIMARY_CLIMATE,
+    CONF_REALFEEL_POINTS,
     CONF_ROOM_FILE,
     CONF_ROOM_ID,
     CONF_RUN_INTERVAL,
@@ -82,6 +84,7 @@ from .const import (
     DEFAULT_OVERDRIVE_STRENGTH,
     DEFAULT_OVERRIDE_DURATION,
     DEFAULT_PREHEAT_RELEASE,
+    DEFAULT_REALFEEL_POINTS,
     DEFAULT_RUN_INTERVAL,
     DEFAULT_TIME_WINDOW_ENABLED,
     DEFAULT_TIME_WINDOW_END,
@@ -333,6 +336,11 @@ class OTCoordinatorData:
     offset_trusted: float | None = None
     offset_asymmetry: float | None = None
     offset_final: float | None = None
+    # RealFeel boost: how far "feels like" is below outdoor (None: not in use or not known),
+    # what that adds to the share of the correction (0-1), and the K it adds to the target.
+    realfeel_gap_k: float | None = None
+    realfeel_share: float = 0.0
+    realfeel_k: float = 0.0
     air_setpoint: float | None = None
     # Air target for the next upward switchpoint's setpoint (None unless one is ahead); what a
     # pre-heat commands. `air_setpoint` stays the target for the period now in force.
@@ -389,6 +397,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         preheat_push_hint=None,
         overdrive_settings=None,
         away_setback=None,
+        realfeel_hint=None,
         spread_hint=None,
         gentle_hint=None,
         gentle_holds=None,
@@ -420,6 +429,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         self._overdrive_settings = overdrive_settings or (lambda: {})
         # (setback K, status) while nobody is at home; lowers the target, never raises it.
         self._away_setback = away_setback or (lambda _now: (0.0, "off"))
+        # ``(now, outdoor) -> (gap K or None, most points)``: see control.realfeel.
+        self._realfeel_hint = realfeel_hint or (lambda _now, _outdoor: (None, 0))
         # (lift K, mode) from the house's heat spreading (see control.spread).
         self._spread_hint = spread_hint or (lambda _now: (None, "off"))
         self._cycle_hint = cycle_hint
@@ -522,6 +533,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
         hub_cfg = (hass.data.get(DOMAIN, {}).get("hub") or {}).get("config") or {}
         for key, default in (
             (CONF_TRUST_K, DEFAULT_TRUST_K),
+            (CONF_REALFEEL_POINTS, DEFAULT_REALFEEL_POINTS),
             (CONF_CAP_UP, DEFAULT_CAP),
             (CONF_CAP_DOWN, DEFAULT_CAP),
             (CONF_OVERDRIVE_LIMIT, DEFAULT_OVERDRIVE_LIMIT),
@@ -1601,6 +1613,34 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
     # Action
     # ------------------------------------------------------------------
 
+    def _realfeel_now(self, d, now) -> None:
+        """How much more of the correction this weather asks for (see control.realfeel)."""
+        points = self._tunables[CONF_REALFEEL_POINTS]
+        try:
+            gap, most = self._realfeel_hint(now, d.outdoor_temp)
+            share = extra_share(gap, points, most)
+        except Exception:  # noqa: BLE001 - the weather extra must never break the room cycle
+            _LOGGER.debug("OT %s: RealFeel boost failed", self.room_name, exc_info=True)
+            return
+        if points > 0:
+            d.realfeel_gap_k, d.realfeel_share = gap, round(share, 3)
+
+    def _required_air(self, d, geometry, env, target) -> tuple[Correction, float]:
+        """The air target for ``target``, and the K in it that come from the RealFeel boost.
+
+        Only a correction upwards is boosted: with warm surfaces or sun on the glass there is
+        no cold to make up for.
+        """
+        params = self._model_params(geometry)
+        plain = required_air_temperature(geometry.surfaces, env, target, params)
+        if d.realfeel_share <= 0 or plain.offset_physical <= 0:
+            return plain, 0.0
+        params = replace(
+            params, trust_k=max(params.trust_k, min(1.0, params.trust_k + d.realfeel_share))
+        )
+        more = required_air_temperature(geometry.surfaces, env, target, params)
+        return more, more.offset_final - plain.offset_final
+
     def _preheat_target(self, d, zone, geometry, env, fallbacks, away_k=0.0):
         """Air target for the upward switchpoint ahead, same model as the target in force."""
         if (
@@ -1615,9 +1655,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             return None
         try:
             target = zone.next_switchpoint_setpoint + d.occupancy_offset - away_k
-            air = required_air_temperature(
-                geometry.surfaces, env, target, self._model_params(geometry)
-            ).air_setpoint
+            air = self._required_air(d, geometry, env, target)[0].air_setpoint
         except ValueError as exc:
             fallbacks.append(f"pre-heat model: {exc}")
             return None
@@ -2481,6 +2519,7 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
                 d.sky_depression_k = round(sky_k, 2)
                 lagged = hub_data.sample_outdoor_lagged(env.t_out - sky_k, now)
                 env = replace(env, t_out_opaque=lagged)
+            self._realfeel_now(d, now)
             if env.t_out_opaque is not None:
                 d.outdoor_opaque = round(env.t_out_opaque, 2)
         d.air_temp, d.air_temp_source = self._air_temperature(geometry, fallbacks, now)
@@ -2521,9 +2560,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             and geometry.surfaces
         ):
             try:
-                correction = required_air_temperature(
-                    geometry.surfaces, env, d.target_ot, self._model_params(geometry)
-                )
+                correction, lift = self._required_air(d, geometry, env, d.target_ot)
+                d.realfeel_k = round(lift, 2)
             except ValueError as exc:
                 fallbacks.append(f"model: {exc}")
         if correction is not None:
@@ -2689,6 +2727,8 @@ class OTCoordinator(DataUpdateCoordinator[OTCoordinatorData]):
             d.reason += f"; pre-heat (shadow) would command {preheat_goal:.1f}"
         if d.away_setback_k and decision.state in (State.ACTIVE, State.SHADOW, State.PREHEAT):
             d.reason += f"; away -{d.away_setback_k:.1f}"
+        if d.realfeel_k >= 0.05 and decision.state in (State.ACTIVE, State.SHADOW):
+            d.reason += f"; RealFeel +{d.realfeel_k:.1f}"
         if braking and decision.state in (State.ACTIVE, State.SHADOW):
             d.overdrive_k = zone_push
             d.reason += f"; predictive braking {zone_push:+.1f}"

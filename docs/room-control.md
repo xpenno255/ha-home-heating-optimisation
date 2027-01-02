@@ -10,6 +10,7 @@ The target sent to a zone is made of:
 - the air temperature that gives the scheduled comfort temperature in that room, from the
   house survey, the weather and the boiler flow (limits: `trust_k`, `cap_up`, `cap_down`);
 - the occupancy offsets and the away setback;
+- the [RealFeel boost](#realfeel-boost), if it is on;
 - the usual difference between the room's sensor and its thermostat (**sensor match** switch);
 - overdrive, heat spreading or predictive maintenance: a lift while the room is short of
   heat, described in [warm-up flow boost](control-configuration.md#warm-up-flow-boost).
@@ -48,6 +49,31 @@ leaves a chosen work zone the setback lifts early, so the house can recover befo
 arrive. It returns when they have gone back to work or nobody arrives in time. A person whose
 location is unknown counts as at home. After a short gap in someone's location the absence
 carries on where it was. Visitor mode suppresses the setback, and it never exceeds 2 K.
+
+## RealFeel boost
+
+Options: **RealFeel boost**, off until a sensor is chosen. Each room applies a share of the
+correction its cold walls and windows ask for (`trust_k`). While the weather service's "feels
+like" temperature is below the outdoor temperature, this raises that share, so the room is a
+little warmer on a windy day than on a calm one with the same temperature outside.
+
+- Each room has a number, **Control RealFeel points**: the percentage points added for each
+  degree of difference. 0, the default, leaves the room out. With 5 points, a room at 40 % goes
+  to 55 % when it feels 3 °C colder than it is.
+- **Most percentage points to add** limits it for the whole house (30 at first). No room applies
+  more than its whole correction, and `cap_up` still holds.
+- In mild weather the correction itself is small, and so is what this adds. With sun on the
+  glass and no cold to make up for, it adds nothing.
+- The difference is the average of the last hour, and the targets follow it in steps, so gusts do
+  not move them. If the sensor goes quiet the last average stands for 3 hours, then nothing is
+  added. The average survives a restart.
+- If the weather service has a second figure for the shade, choose that one: HHO already allows
+  for sun on the windows.
+- A warm-up aims for the raised target. Outside its operating window a room keeps its scheduled
+  temperature.
+
+The room state shows `realfeel_gap_k`, `realfeel_share` and `realfeel_k` (what it adds to the
+target), and the control report has a `realfeel` section.
 
 ## Room sensor watch
 

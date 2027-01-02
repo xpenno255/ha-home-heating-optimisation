@@ -8,6 +8,8 @@ from .control.entities import ControlEntity
 PARALLEL_UPDATES = 0
 ROOM_NUMBERS = (
     ("trust_k", 0, 1, 0.05, None),
+    # Added to trust_k for each °C that "feels like" is below outdoor (0 = off).
+    ("realfeel_points", 0, 20, 1, "%"),
     ("cap_up", 0, 3, 0.5, "K"),
     ("cap_down", 0, 3, 0.5, "K"),
     # 0 = use the Overdrive limit in the warm-up settings.

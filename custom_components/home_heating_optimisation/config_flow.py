@@ -57,6 +57,10 @@ from .control.gentle_policy import ROOM_LISTS as GENTLE_ROOM_LISTS
 from .control.gentle_policy import SECTION as GENTLE_SECTION
 from .control.gentle_policy import gentle_config
 from .control.gentle_policy import validation_error as gentle_validation_error
+from .control.realfeel import DEFAULTS as REALFEEL_DEFAULTS
+from .control.realfeel import MAX_POINTS as REALFEEL_MAX_POINTS
+from .control.realfeel import SECTION as REALFEEL_SECTION
+from .control.realfeel import realfeel_config
 from .control.sensor_watch import RANGES as SENSOR_WATCH_RANGES
 from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
 from .control.sensor_watch import sensor_watch_config
@@ -176,6 +180,7 @@ KEPT_SECTIONS = (
     "energy",
     "scorecard",
     AWAY_SECTION,
+    REALFEEL_SECTION,
     DHW_SECTION,
     CUTOFF_SECTION,
     OPTIMUM_SECTION,
@@ -424,6 +429,7 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
                 "warmup_boost",
                 "preheat",
                 "away",
+                "realfeel",
                 "dhw_boiler",
                 "gentle",
             ],
@@ -1190,6 +1196,29 @@ class HeatingOptionsFlow(MappingFlow, OptionsFlow):
                 vol.Coerce(coerce), vol.Range(min=low, max=high)
             )
         return self.async_show_form(step_id="away", errors=errors, data_schema=vol.Schema(schema))
+
+    async def async_step_realfeel(self, user_input=None):
+        """RealFeel boost: more of the comfort correction on raw, windy days."""
+        self.current = effective_config(self.config_entry)
+        old = realfeel_config(self.current)
+        if user_input is not None:
+            # A cleared sensor is left out of the form's answer: the boost is off.
+            values = {**REALFEEL_DEFAULTS, **user_input}
+            return self.async_create_entry(
+                title=NAME,
+                data={
+                    **self.current,
+                    REALFEEL_SECTION: realfeel_config({REALFEEL_SECTION: values}),
+                },
+            )
+        low, high = REALFEEL_MAX_POINTS
+        schema = {
+            optional("sensor", old): entity_selector(("sensor",)),
+            vol.Required("max_points", default=old["max_points"]): vol.All(
+                vol.Coerce(int), vol.Range(min=low, max=high)
+            ),
+        }
+        return self.async_show_form(step_id="realfeel", data_schema=vol.Schema(schema))
 
     async def async_step_gentle(self, user_input=None):
         """Gentle heating: which rooms lead it, and whether to watch what it would do."""
