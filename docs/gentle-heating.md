@@ -25,7 +25,8 @@ its power limit (a number that lapses by itself, such as EMS-ESP's `selburnpow`)
   [The warm-up from cold](#the-warm-up-from-cold).
 - **Hot water**: the radiators are turned down, by night too, so all the heat goes into the cylinder.
   Normal control has the boiler, at more power if you allow it. See [Hot water](#hot-water).
-- **Night**: normal control has the boiler and the rooms, until the rooms must begin to warm.
+- **Night**: normal control has the boiler and the rooms, until the rooms must begin to warm. Or
+  gentle heating holds them, if you let it: see [The night](#the-night).
 
 A room's comfort target stays what it was. Overdrive, heat spreading, predictive maintenance and
 the planned pre-heat stand aside while gentle heating is steering, and learn nothing from it: it
@@ -39,13 +40,15 @@ much as keeps it there. It does not stop on the way, because stops cost time. Th
 radiators never goes over 67 °C, and is held under a ceiling (the mean of flow and return, 60 °C at
 most) that comes down:
 
-- as the main rooms get within 1.25 °C of their targets, counting the heat already on its way;
-- over the 40 minutes before they are due: 10 minutes before, it is down to 44 °C, warm rooms or not,
-  so the radiators are not hot when you get up;
+- as the main rooms get within 0.7 °C of their targets, counting the heat already on its way, down to
+  the water that will [hold them](#the-water-that-holds-the-rooms) in this weather and no lower;
+- over the 40 minutes before they are due: 10 minutes before, it is down to 52 °C even if they are
+  still short, so the radiators are not hot when you get up;
 - when the return passes 52 °C, so the boiler keeps condensing. At 54 °C only the least power is left.
 
 Ordinary burns and pauses take over once the main rooms are within 0.1 °C, or when even the least
-power is more than the radiators take. If a main room is still short at its scheduled time, the
+power is more than the radiators take. The hot part comes back if clearly more radiator opens after
+that: a small room may start well before the big one. If a main room is still short at its scheduled time, the
 gentler end of the warm-up goes on until it is within 0.2 °C, for 2 hours at the most. It also ends
 when the target comes down or the room's heating hours are over. Other rooms get 45 minutes, and
 never make the water hotter.
@@ -53,20 +56,32 @@ never make the water hotter.
 | Option | What it changes |
 |---|---|
 | Highest power, for a warm-up from cold | 60 % by default. More warms the house sooner. Above the normal limit it also needs the boiler's stored power limit, see [Hot water](#hot-water) |
-| Water to ease the radiators down to | 44 °C by default. Lower: cooler radiators when you get up, and rooms that are still short catch up more slowly |
+| Water to ease the radiators down to | 44 °C by default. Used only while the outdoor temperature is not known: then the water comes down to this by the clock, from 1.25 °C short |
 | Minutes before the rooms are due | 10 by default |
 
 These three apply at once, without a reload. On the sensor `warm_up_power` is `on` during the hot
 part, and afterwards says why it ended: `rooms_there` or `more_than_radiators_take`.
+
+## The water that holds the rooms
+
+A room at its target loses heat in proportion to how much colder it is outside, so the water that
+just holds it there depends on the weather: for a room at 20 °C about 40 °C (the mean of flow and
+return) at 5 °C outside, and 45 °C at 0 °C. Gentle heating works it out for the main room with the biggest
+radiator that is warming up, or for the bigger main room otherwise. A warm-up eases down to it, and
+the burns after it go on from there. Without it the water could only follow a shortfall, and in the
+cold a room would settle a few tenths under its target.
+
+One figure per room is learnt from hours after dark in which the room stayed level with its
+radiator open. `holding_water` on the sensor shows the result for now.
 
 ## Cold weather
 
 When it is cold one burn can last all day, and lowest power may not hold the main rooms. So within a
 burn the water follows them. While one is 0.25 °C or more under its target (averaged over 5 minutes),
 the water gets 1 °C warmer every 5 minutes, to a level that depends on how short the room is and never
-over the usual highest. Once the flame has been on for 10 minutes the boiler may give up to 10 points more
+over the usual highest. From 0.1 °C it does so only up to the water that holds the rooms. Once the flame has been on for 10 minutes the boiler may give up to 10 points more
 (41 % where the lowest is 31 %), only as much as the water needs. Lowest power is back once the room
-is within 0.2 °C on average, and the water cools a degree at a time once the rooms are over their targets.
+is within 0.1 °C on average, and the water cools a degree at a time once the rooms are over their targets.
 
 A main room counts only while its radiator is open. Rooms with an open window, or that HHO does not
 run at the moment, do not count.
@@ -83,13 +98,31 @@ extra power.
 
 On the sensor `deep_cold` is `off`, `ready` (allowed, not needed now) or `in_use`.
 
+## The night
+
+By default normal control has the night: short burns, and rooms that can sink some tenths under their night
+temperature, which the morning then has to make up for. The switch **Gentle heating at night**
+(`switch.home_heating_optimisation_gentle_heating_nights`), off by default, keeps gentle heating on
+around the clock. It applies to the night hours and to every room outside its operating window:
+
+- such a room is held at its **scheduled temperature as it is**, without the comfort correction and
+  the top-up it has by day, since nobody sits there to feel a cold wall;
+- the circulation room closes at its own night temperature, like the others;
+- the morning's warm-up is still the hot one, and hot water still comes first;
+- if gentle heating has to let go, normal control has the house, as by day.
+
+It works at once and is remembered. It costs some gas, because the rooms are warmer at night: on a simulated house
+2 % of the day's gas at 9 °C outside, 4 % at 5 °C, 6 % at 1 °C and 9 % at -3 °C. On the sensor
+`nights` is `held` or `normal_control`.
+
 ## When a warm-up starts
 
 Each room learns how many minutes it needs for each degree, once for a start from cold and once for
 the day. The time allowed is that pace times the climb, plus a few minutes for the radiator to get
 hot and a margin of 20 minutes. It starts earlier when:
 
-- **it is colder outside**: 2 % longer for each degree below 8 °C;
+- **it is colder outside**: from cold about 5 % longer for each degree below 8 °C (half as long again
+  at 0 °C), by day 2 %;
 - **more rooms are below their target**: they share the boiler's low power, so the water is cooler.
   1 % longer for each kW of radiator open above 12;
 - **hot water is due by day**: that time is not heating time, and is added.
@@ -97,7 +130,9 @@ hot and a margin of 20 minutes. It starts earlier when:
 After the night it is the other way round: a warm-up waits until a hot water charge that falls
 inside it is over, even if that leaves less time than it would have had.
 
-The two percentages are assumptions, together limited to between 15 % less and 40 % more. In
+Together these are limited to between 30 % less and 120 % more from cold, and 15 % less and 40 % more by
+day. How much the weather matters differs from room to room, so a past warm-up counts for more the
+nearer its weather was to today's. In
 weather more than 3 °C colder, or with clearly more radiators open, than a room has warmed up in
 twice before, it is never allowed less time than the first cautious rule gave (30 minutes and
 60 minutes for each degree from cold, 40 and 140 by day, lengthened for the weather and the load).
@@ -106,7 +141,8 @@ It never starts more than four hours ahead.
 It learns from every warm-up in *active* that it saw from the start. Not from one with a window
 open, a room set by hand, a lowered target, lost readings, hot water in the middle of it or another
 heat source, such as an oven.
-After a late one, the next starts earlier at once. The first guess comes from the room's warm-ups
+After a late one, the next in similar weather (within 4 °C) starts earlier at once; a mild morning after
+a late cold one does not. The first guess comes from the room's warm-ups
 under normal control.
 
 On the sensor, each room's `warm_up` shows the next start and what it was worked out from, and
@@ -204,7 +240,7 @@ night hours.
 | `pause` | The flame is out and the pump running |
 | `idle` | No room needs heat |
 | `hot_water` | The cylinder is being heated |
-| `rest` | Night, but for hot water: normal control has the house |
+| `rest` | Night, but for hot water: normal control has the house. Not with the night switch on |
 | `waiting` | Active, but it may not run: see `waiting_for` |
 | `no_readings` | Something it needs is missing: see `missing` |
 | `stood_down` | Evohome is set to away or off |

@@ -36,6 +36,7 @@ def event(pace=30.0, outdoor=8.0, kw=15.0, late=False, at=RISE - timedelta(days=
         "open_kw": kw,
         "pace": pace,
         "late": late,
+        "factor": factor(outdoor, kw),
     }
 
 
@@ -64,13 +65,17 @@ def test_colder_weather_more_radiators_and_a_longer_climb_each_start_it_earlier(
         steps = {"outdoor": (12, 8, 4, 0), "kw": (10, 14, 20, 25), "climb": (0.5, 1, 1.5, 2)}
         leads = [plan(lessons(*many), **{change: v}).lead for v in steps[change]]
         assert leads == sorted(leads) and leads[0] < leads[-1], change
-    assert factor(-30, 40) == CFG.factor[1] and factor(30, 0) == CFG.factor[0]
+    for cold, (low, high) in zip((True, False), CFG.factor, strict=True):
+        assert factor(-30, 40, cold) == high and factor(30, 0, cold) == low
+    # The weather counts for far more after a night than by day, with the radiators warm already.
+    assert factor(0, 12) == pytest.approx(1.49, abs=0.01)
+    assert factor(0, 12, cold=False) == pytest.approx(1.17, abs=0.01)
 
 
 def test_colder_or_fuller_than_ever_seen_it_keeps_to_the_cautious_rule():
     assert not plan(outdoor=5.0).cautious
     cold = plan(outdoor=0.0)
-    assert cold.cautious and cold.lead == pytest.approx((30 + 60 * 1.4) * cold.factor, abs=0.1)
+    assert cold.cautious and cold.lead == pytest.approx((30 + 60 * 1.4) * 1.4, abs=0.1)
     assert plan(kw=22.0).cautious
     assert plan(lessons(event())).cautious  # one warm-up is not enough
     assert plan(lessons(event(outdoor=0.0), event(outdoor=0.0)), outdoor=0.0).cautious is False
@@ -101,7 +106,7 @@ def test_it_never_starts_more_than_four_hours_ahead():
 )
 def test_time_spent_on_hot_water_is_not_counted_as_heating(begins, ends, expected):
     charge = (RISE - timedelta(minutes=begins), RISE - timedelta(minutes=ends))
-    by_day = {"living": {"warm": {**lessons(event(), event())["living"]["cold"], "pace": 35.0}}}
+    by_day = {"living": {"warm": lessons(event(35.0), event(35.0))["living"]["cold"]}}
     p = plan(by_day, kw=12.0, cold=False, hot_water=charge)
     assert p.lead == 74.0 and ahead(p) == expected
 
@@ -127,6 +132,33 @@ def test_after_a_late_morning_the_next_start_is_earlier_at_once():
     after = plan(lessons(event(), event(), event(44.0, late=True)))
     assert after.pace == 44.0 and after.lead > before.lead
     assert plan(lessons(event(), event(), event(90.0, late=True))).pace == 45.0  # within reason
+
+
+def test_a_past_morning_counts_for_more_the_nearer_its_weather_was():
+    cold, mild = ([event(pace, outdoor=out)] * 4 for pace, out in ((45.0, 0.0), (20.0, 9.0)))
+    for order in (cold + mild, mild + cold):
+        taught = lessons(*order)
+        assert plan(taught, outdoor=0.0).pace == 45.0
+        assert plan(taught, outdoor=9.0).pace == 20.0
+
+
+def test_a_late_cold_morning_is_made_up_for_in_the_cold_and_not_on_a_mild_one():
+    good = [event(outdoor=8.0)] * 3
+    late = event(50.0, outdoor=0.0, late=True)
+    for since in ([], [event(outdoor=9.0)]):  # a mild morning in between changes nothing
+        taught = lessons(*good, late, *since)
+        assert plan(taught, outdoor=1.0).pace == 45.0  # within reason
+        assert plan(taught, outdoor=8.0).pace == 30.0
+
+
+def test_what_was_learnt_before_the_weather_counted_for_more_is_worked_out_again():
+    old = event(40.0, outdoor=0.0, kw=12.0)
+    del old["factor"]  # 40 minutes a kelvin, after allowing for the 16 % of then
+    (now,) = usable(lessons(old))["living"]["cold"]["events"]
+    assert now["factor"] == factor(0.0, 12.0)
+    assert now["pace"] * now["factor"] == pytest.approx(40 * 1.16, abs=0.1)
+    again = usable(lessons(now))["living"]["cold"]["events"]
+    assert again == [now]
 
 
 # --- learning ----------------------------------------------------------------------------

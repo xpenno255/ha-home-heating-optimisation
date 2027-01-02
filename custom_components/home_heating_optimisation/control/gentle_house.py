@@ -89,11 +89,13 @@ def house_step(
     warmth: Warmth | None = None,
     water: WaterRun | None = None,
     more_power: bool = True,
+    night: bool = False,
 ) -> HousePlan:
     """One look at the whole house. Call it as often as the boiler is read.
 
     ``water`` is the hot water run as ``gentle_water.water_step`` has it; ``more_power`` is false
-    while someone else has a say in the boiler.
+    while someone else has a say in the boiler. ``night`` says the rooms are being held through
+    the night: the morning's warm-up is then as after a night without heating.
     """
     house, demand, looked = state.rooms, state.demand, state.rooms_at
     ends = state.water_ends if state.boiler.phase == HOT_WATER else None
@@ -107,7 +109,8 @@ def house_step(
     # Rises that follow the first burn from cold are part of the same cold start.
     cold_at = state.boiler.cold_at
     cold = (
-        state.boiler.phase == REST
+        night
+        or state.boiler.phase == REST
         or state.boiler.from_rest
         or rested(state.boiler, now, cfg.boiler)
         or (cold_at is not None and now - cold_at <= cfg.boiler.cold_for)
@@ -152,7 +155,7 @@ def house_step(
         look(state.boiler.phase)
     done = water is not None and water.over_at is not None and water.done
     # The valves are looked at every time, not once a minute: a burn waits for them.
-    demand = replace(demand, flowing=flowing(house, rooms))
+    demand = replace(demand, flowing=flowing(house, rooms), night=night)
     step = gentle_step(state.boiler, reading, demand, now, cfg.boiler, water_done=done)
     if step.event:
         events.append(("boiler", step.event))

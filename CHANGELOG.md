@@ -2,6 +2,18 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.47.0 - warm-ups that know the weather, and nights
+
+For a house whose Living room reached its target two and a half hours late on a freezing morning.
+
+- **The morning warm-up eases off by the rooms, not by the clock.** The water used to be let down to 44 °C by ten minutes before the rooms were due, however short they still were. It now stays hot until they are nearly there, and then comes down to the water that holds them in that day's weather. See [the water that holds the rooms](docs/gentle-heating.md#the-water-that-holds-the-rooms).
+- **The start allows for the cold.** A start from cold is given about 5 % more time for each degree below 8 °C instead of 2 %. Each room's past warm-ups count for more the nearer their weather was to today's, so a late cold morning makes the next cold morning start earlier, not a mild one. What was learnt before is kept and worked out again.
+- **No more settling a few tenths short in the cold.** After a warm-up, and all day, the water goes up to what holds the main rooms in this weather, from a shortfall of 0.1 °C. One figure per main room is learnt for it.
+- **Gentle heating at night**, a new switch that is off by default. On, gentle heating also runs at night and for rooms outside their operating window, and holds them at their scheduled temperature without the comfort correction. Longer burns and steadier rooms, for some more gas. See [the night](docs/gentle-heating.md#the-night).
+- **A small room that starts first no longer ends the hot warm-up for the big one.**
+- **No false "boiler did not light".** With hot water left by a warm-up and one small radiator open, the boiler rightly stays off for a while. That ended gentle heating after 15 minutes; it now gets 45, if the zone valve and a radiator are known to be open.
+- Tested against a simulated house fitted to twelve nights, not yet on a real morning.
+
 ## 0.46.0 - at-home mode
 
 - **A weekday heated like a Saturday**, for a bank holiday or a day off. Turn on `input_boolean.at_home_mode` and the rooms chosen for it follow Saturday's times and temperatures. Each room has a new switch, **Control at home enabled**, off by default. See [at-home mode](docs/room-control.md#at-home-mode).

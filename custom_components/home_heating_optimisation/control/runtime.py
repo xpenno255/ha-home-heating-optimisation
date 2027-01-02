@@ -622,6 +622,7 @@ class Controls:
         self.cycle_watch.start(self.config["boiler"]["config"])
         self.gentle.restore(self.settings.get("gentle_memory"))
         self.gentle.deep_cold = self.settings.get("gentle_deep_cold") is True
+        self.gentle.nights = self.settings.get("gentle_nights") is True
         self.gentle.tell()  # its switch may be there already
         self.gentle.stored.restore(self.settings.get(STORED_LIMIT))
         self.gentle.start()
@@ -710,34 +711,41 @@ class Controls:
                 origin="user",
             )
 
-    async def _keep_deep_cold(self, allowed):
+    async def _keep_choice(self, key, allowed):
         """Save the choice; True only when the file reads back with it."""
-        self.settings.set("gentle_deep_cold", allowed)
+        self.settings.set(key, allowed)
         try:
-            return await self.settings.async_save(verify=("gentle_deep_cold",))
+            return await self.settings.async_save(verify=(key,))
         except Exception:  # noqa: BLE001 - the caller tells the user
             return False
 
     async def set_gentle_deep_cold(self, allowed):
         """Whether gentle heating may go over its usual water and power in deep cold."""
+        await self._set_gentle_choice("deep_cold", "Deep cold", allowed)
+
+    async def set_gentle_nights(self, allowed):
+        """Whether gentle heating holds the rooms through the night."""
+        await self._set_gentle_choice("nights", "Gentle heating at night", allowed)
+
+    async def _set_gentle_choice(self, name, label, allowed):
         async with self.lock:
-            previous = self.gentle.deep_cold
-            kept = await self._keep_deep_cold(allowed)
+            key, previous = f"gentle_{name}", getattr(self.gentle, name)
+            kept = await self._keep_choice(key, allowed)
             if allowed and not kept:
                 # The file may hold either answer now, so the old one is written back.
-                undone = await self._keep_deep_cold(previous)
+                undone = await self._keep_choice(key, previous)
                 now = "on" if previous else "off"
-                problem = f"Deep cold stays {now}: the change could not be saved"
+                problem = f"{label} stays {now}: the change could not be saved"
                 if not undone:
                     problem += f", and after a restart it may not be {now}"
                 raise HomeAssistantError(problem)
-            self.gentle.deep_cold = allowed
+            setattr(self.gentle, name, allowed)
             self.gentle.tell()
             self.journal_event(
                 "mode_change",
                 "boiler",
                 {
-                    "what": "gentle_deep_cold",
+                    "what": key,
                     "from": "on" if previous else "off",
                     "to": "on" if allowed else "off",
                     "outcome": "applied",
@@ -746,7 +754,7 @@ class Controls:
             )
             if not kept:
                 raise HomeAssistantError(
-                    "Deep cold is off, but that could not be saved: a restart may turn it on again"
+                    f"{label} is off, but that could not be saved: a restart may turn it on again"
                 )
 
     def _clear_gentle_problem(self):
@@ -817,6 +825,7 @@ class Controls:
             "last_burn_at": at.isoformat() if at else None,
             "cold_at": self.gentle.cold_at.isoformat() if self.gentle.cold_at else None,
             "warmups": self.gentle.lessons,
+            "holding": self.gentle.holding,
             "water": self.gentle.water_memory(),
         }
         if memory != self.settings.get("gentle_memory"):

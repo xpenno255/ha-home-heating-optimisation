@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from .boiler.core.gentle import BURN, HOT_WATER, GentleDemand
+from .gentle_heat import holding_water
 from .gentle_warmup import TOGETHER, Warmth, WarmupPlan, plan_warmup
 
 OPEN, LOW = "open", "low"
@@ -88,13 +89,16 @@ class GentleRoom:
     room_id: str
     air: float | None
     zone: float | None  # what Evohome's own sensor reads
-    target: float | None  # HHO's comfort target
+    target: float | None  # HHO's comfort target (at night the one it would have by day)
     rated_kw: float
     valve: float | None = None  # how far its valve is open, 0-1
     controllable: bool = True  # HHO is running it: not set by hand, away or failed
     zone_target: float | None = None  # what Evohome is aiming at now
     window: bool = False
     early: bool = False  # outside its operating window: only to warm up for a rise
+    # What it is held at in the night: the scheduled temperature as it is, since nobody sits there
+    # to feel a cold wall. ``target`` is still what a coming rise goes by.
+    night: float | None = None
     scheduled: float | None = None
     next_scheduled: float | None = None
     next_at: datetime | None = None
@@ -103,6 +107,16 @@ class GentleRoom:
     circulation: bool = False
     close_at_level: bool = False  # overshoots: closes on reaching its level
     starts_alone: bool = False  # cools fast: any shortfall is worth a burn
+
+    @property
+    def goal(self) -> float | None:
+        """Its target now."""
+        return self.target if self.night is None else self.night
+
+    @property
+    def over(self) -> bool:
+        """Kept open well past its level. Not in the night: its heat would be wasted."""
+        return self.circulation and self.night is None
 
 
 @dataclass(frozen=True)
@@ -171,7 +185,7 @@ def _plan(room, rooms, now, cfg, cold, warmth, heating_allowed) -> WarmupPlan | 
         goal = _coming(r)
         if goal is not None and abs(r.next_at - room.next_at) <= TOGETHER:
             return goal - r.air > 0.1
-        return heating_allowed and not r.early and r.target - r.air > 0.1
+        return heating_allowed and not r.early and r.goal - r.air > 0.1
 
     able = [r for r in rooms if r.target is not None and not r.window]
     open_kw = sum(r.rated_kw for r in able if r is room or open_then(r))
@@ -190,7 +204,7 @@ def _recovered(room, state, rise_at, now, cfg, heating_allowed) -> bool:
 
 def _caught_up(room, state, cfg) -> bool:
     """There, or with a target that came down: nothing more to catch up with."""
-    target = round(room.target + cfg.comfort_offset, 2)
+    target = round(room.goal + cfg.comfort_offset, 2)
     fell = target <= state.targets.get(room.room_id, target) - 0.3
     return fell or round(target - room.air, 2) <= cfg.warmup_there_k
 
@@ -198,7 +212,7 @@ def _caught_up(room, state, cfg) -> bool:
 def _level(room, state, plan, history, now, cfg, heating_allowed=True):
     """(level, target without top-up, rise being prepared for, target came down)."""
     offset = 0.0 if room.circulation else cfg.comfort_offset
-    target = room.target
+    target = room.goal
     rise_at = state.warmups.get(room.room_id)
     if rise_at and _recovered(room, state, rise_at, now, cfg, heating_allowed):
         rise_at = None
@@ -213,7 +227,7 @@ def _level(room, state, plan, history, now, cfg, heating_allowed=True):
     target = level = round(target + offset, 2)
     # A target that came down is meant: forget the peak and let the room fall.
     fell = target <= state.targets.get(room.room_id, target) - 0.3
-    if (room.main or room.comfort) and not fell:
+    if (room.main or room.comfort) and not fell and room.night is None:
         for when, air, heated in history:
             if room.room_id in heated:
                 over = min(air[room.room_id] - cfg.topup_under_peak_k - target, cfg.topup_max_k)
@@ -312,7 +326,7 @@ def rooms_step(
         opened = {}
         for key, room in known.items():
             again = key in spared
-            under = round(targets[key] if room.target is None else room.target, 2) - room.air
+            under = round(targets[key] if room.target is None else room.goal, 2) - room.air
             if spare and (
                 round(under, 2) >= cfg.spare_short_k[again]
                 or (under > 0 and room.air < cfg.spare_under_c[again])
@@ -330,7 +344,7 @@ def rooms_step(
             over = -short(key)
             if key in opened:
                 rested = now - opened[key] >= cfg.min_open
-                if room.circulation:
+                if room.over:
                     done = over >= cfg.circulation_over_k
                 else:
                     limit = 0.0 if room.close_at_level else cfg.close_over_k
@@ -340,7 +354,7 @@ def rooms_step(
                     shut_at[key] = now
                     events.append((key, "closed"))
             elif allowed(room):
-                limit = cfg.circulation_open_k if room.circulation else -cfg.open_short_k
+                limit = cfg.circulation_open_k if room.over else -cfg.open_short_k
                 waited = key not in shut_at or now - shut_at[key] >= cfg.min_shut
                 if over <= limit and waited:
                     opened[key] = now
@@ -358,7 +372,7 @@ def rooms_step(
         plans,
         history,
     )
-    demand = _demand(new, known, phase, now, cfg, cold_ends)
+    demand = _demand(new, known, phase, now, cfg, cold_ends, warmth)
     if not heating_allowed and not warmups:
         # The conventional strategy will see to a room set by hand, too.
         demand = replace(demand, resting=True, wanted=False)
@@ -410,7 +424,7 @@ def _calling(room) -> bool:
     )
 
 
-def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
+def _demand(state, known, phase, now, cfg, cold_ends=None, warmth=None) -> GentleDemand:
     def short(key):
         return round(state.levels[key] - known[key].air, 2)
 
@@ -442,6 +456,11 @@ def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
     under = {k: max(0.0, round(state.targets[k] - known[k].air, 2)) for k in warming}
     behind = sum(known[k].rated_kw * under[k] for k in warming)
     biggest = max(warming, key=lambda k: known[k].rated_kw, default=None)
+    steady = [k for k in warming or main if known[k].target is not None]
+    largest = max(steady, key=lambda k: known[k].rated_kw, default=None)
+    hold = None
+    if largest and warmth:
+        hold = holding_water(state.targets[largest], warmth.outdoor, warmth.holding.get(largest))
     return GentleDemand(
         wanted=wanted,
         lead=lead,
@@ -453,6 +472,7 @@ def _demand(state, known, phase, now, cfg, cold_ends=None) -> GentleDemand:
         warming_worst=max(under.values(), default=None),
         warming_for=min((state.warmups[k] for k in warming if under[k]), default=None),
         open_kw=round(sum(known[k].rated_kw for k in state.opened), 2),
+        hold=hold,
     )
 
 

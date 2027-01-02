@@ -11,6 +11,7 @@ from custom_components.home_heating_optimisation.control.boiler.core.gentle impo
     HOT_WATER,
     IDLE,
     PAUSE,
+    REST,
     GentleConfig,
     GentleDemand,
     GentleReading,
@@ -607,14 +608,16 @@ def test_the_aim_moves_one_step_a_cycle(short, aim):
     assert step.state.phase == BURN and step.state.aim == aim
 
 
-def holding(behind, looks, state=None, every=30, reading=LIT, start=0, cfg=GentleConfig()):
+def holding(
+    behind, looks, state=None, every=30, reading=LIT, start=0, cfg=GentleConfig(), hold=None
+):
     """One long burn, with a main room this far under its target (or a function of the minute)."""
     state = state or burning(0)[0]
     steps = []
     for look in range(looks):
         minute = start + look * every / 60
         short = behind(minute) if callable(behind) else behind
-        demand = replace(WANTED, behind=short, lead_short=short or 0.0)
+        demand = replace(WANTED, behind=short, lead_short=short or 0.0, hold=hold)
         steps.append(gentle_step(state, reading, demand, DAY + timedelta(minutes=minute), cfg))
         state = steps[-1].state
     assert not any(s.fault for s in steps)
@@ -1263,3 +1266,94 @@ def test_a_call_that_ends_just_after_the_burn_began_does_not_end_the_burn():
         step = gentle_step(state, lost, demand, DAY + timedelta(minutes=minutes))
         state = step.state
     assert step.fault == gentle.NO_CALL
+
+
+# --- the water that holds the rooms, and the night ------------------------------------------
+
+
+def test_near_its_target_a_room_gets_the_water_that_holds_it_in_this_weather():
+    def last(hold, behind=0.15):
+        steps = holding(lambda _: behind, 140, cfg=replace(DEEP, deep_cold=False), hold=hold)
+        return steps[-1].state.aim
+
+    assert last(None) == 35.0  # only the shortfall to go by: too small to ask for anything
+    assert last(46.0) == 42.0  # a few degrees under it, as burns run over their aim
+    assert last(60.0) == 44.0 and last(30.0) == 38.0  # within the usual limits
+    assert last(46.0, behind=0.05) == 35.0  # there
+    assert last(46.0, behind=0.3) == 44.0  # and a shortfall comes on top of it
+
+
+def test_after_a_warm_up_the_burn_goes_on_with_the_water_that_holds_the_rooms():
+    state, now = burning(5, cold_at=DAY)
+    step = gentle_step(state, LIT_COLD, warming(2.0, hold=46.0), now)
+    assert step.state.warm.on
+    step = gentle_step(step.state, LIT_COLD, warming(0.0, hold=46.0), now + timedelta(seconds=10))
+    assert not step.state.warm.on and step.state.aim == 42.0
+
+
+def test_hot_water_standing_while_a_radiator_takes_it_is_no_failure_to_light():
+    (state, _), hot = burning(0), replace(LIT, flame=False, power=0.0, flow=46.0)
+    state = replace(state, ready=True, lit_at=None)
+
+    def minutes(reading, flowing):
+        now, looked = state, 0
+        for look in range(60):
+            looked = look
+            demand = replace(WANTED, flowing=flowing)
+            step = gentle_step(now, reading, demand, DAY + timedelta(minutes=look))
+            if step.fault:
+                assert step.fault == gentle.NO_LIGHT
+                break
+            now = step.state
+        return looked
+
+    assert minutes(hot, True) == 45
+    assert minutes(hot, None) == minutes(replace(hot, valve=False), True) == 15
+    assert minutes(replace(hot, flow=30.0), True) == 15
+
+
+def test_held_through_the_night_the_morning_still_begins_with_the_hot_warm_up():
+    now = DAY + 8 * HOUR
+    lately = replace(burning(0)[0], last_burn_at=now, since=now, cold_at=DAY - 16 * HOUR)
+    for night, on in ((True, True), (False, False)):
+        step = gentle_step(lately, LIT_COLD, warming(2.0, night=night), now)
+        assert step.state.warm.on is on
+    # Hours without a burn, and then one only to hold the rooms: that is not the warm-up yet.
+    quiet = replace(initial_state(DAY), last_burn_at=DAY - 4 * HOUR)
+    step = gentle_step(quiet, RESTING, replace(WANTED, night=True), DAY)
+    assert step.state.phase == BURN and step.state.cold_at is None
+    later = DAY + 2 * HOUR
+    step = gentle_step(step.state, LIT_COLD, warming(2.0, night=True), later)
+    assert step.state.warm.on and step.state.cold_at == later
+
+
+def at_night(**kw):
+    """The pretend house from 01:00 to 08:00, its rooms due at 07:00."""
+    house = House(outdoor=2.0, hour=1.0, morning=True, **kw)
+    house.leak, house.mass = 0.28, 9.4
+    house.lessons = {}
+    return house
+
+
+def test_the_rooms_are_held_at_their_night_temperature_and_no_higher():
+    house = at_night()
+    house.nights = True
+    house.air = {k: house.comfort(k) for k in house.air}
+    lowest, highest = dict(house.air), dict(house.air)
+    while house.hour < 4 and not house.fault:
+        house.run(0.1)
+        for key, air in house.air.items():
+            lowest[key], highest[key] = min(lowest[key], air), max(highest[key], air)
+    assert house.fault is None and REST not in {phase for _, phase, *_ in house.trace}
+    for key in ("living", "kitchen"):
+        # Neither let go, nor given the correction it has by day or a top-up.
+        assert house.comfort(key) - 0.3 < lowest[key]
+        assert highest[key] < house.comfort(key) + 0.35
+    house.run(4)
+    assert house.fault is None and house.saw("living warmup_started")
+    assert ROOMS["living"][1] - house.air["living"] < 0.3
+
+
+def test_without_the_switch_the_night_is_left_to_normal_control():
+    house = at_night().run(1)
+    assert {phase for _, phase, *_ in house.trace[20:]} == {REST} and not house.told

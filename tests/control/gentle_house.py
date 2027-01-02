@@ -67,6 +67,7 @@ class House:
         self.returns = []
         # With ``lessons`` the house learns its warm-ups, as gentle_watch has it do.
         self.lessons, self.hot_water, self.climbs, self.warmups = None, None, {}, {}
+        self.nights = False  # held through the night by gentle heating too
 
     @property
     def boiler(self):
@@ -104,13 +105,15 @@ class House:
             if self.morning and self.hour < 7:
                 rise, at = NIGHT.get(key), 7
             now_told = self.comfort(key)
+            held = self.nights and self.at_night
             out.append(
                 GentleRoom(
                     key,
                     round(self.air[key], 1),
                     round(self.air[key], 1),
-                    self.comfort(key),
+                    self.comfort(key) + (0.4 if held else 0.0),  # by day it has a correction
                     kw,
+                    night=now_told if held else None,
                     controllable=key not in self.by_hand,
                     window=key in self.faults.get("windows", ()),
                     scheduled=now_told if rise else None,
@@ -140,6 +143,10 @@ class House:
             float(self.power),
         )
 
+    @property
+    def at_night(self):
+        return self.hour >= 22.1 or (self.morning and self.hour < 7)
+
     def control(self):
         plan = house_step(
             self.state,
@@ -147,7 +154,8 @@ class House:
             self.room_list(),
             self.now,
             self.cfg,
-            heating_allowed=self.hour < 22.1 and not (self.morning and self.hour < 7),
+            heating_allowed=self.nights or not self.at_night,
+            night=self.nights and self.at_night,
             warmth=None
             if self.lessons is None
             else Warmth(self.lessons, self.outdoor, self.hot_water),
