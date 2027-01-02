@@ -2,6 +2,14 @@
 
 Remaining commissioning and roadmap work is tracked in the [GitHub backlog index (#12)](https://github.com/xpenno255/ha-home-heating-optimisation/issues/12). Every 0.6.x release is a commissioning prerelease: software validation is complete, physical commissioning is not.
 
+## 0.48.0 - RealFeel boost
+
+- **A little warmer on raw, windy days.** While the weather service's "feels like" temperature is below the outdoor temperature, a room applies more of its comfort correction: so many percentage points for each degree, up to a maximum. On a calm day nothing is added. See [RealFeel boost](docs/room-control.md#realfeel-boost).
+- Two things turn it on: the sensor, in the new **RealFeel boost** options, and each room's new number **Control RealFeel points**. Both start off. 5 points is a fair first try.
+- Warm-ups aim for the raised target. Nights, and rooms outside their operating window, keep their scheduled temperature.
+- Nothing is added when the sensor has not been heard for 3 hours, and nothing is ever taken away.
+- With it off, nothing changes.
+
 ## 0.47.0 - warm-ups that know the weather, and nights
 
 For a house whose Living room reached its target two and a half hours late on a freezing morning.

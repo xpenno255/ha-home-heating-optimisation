@@ -27,6 +27,7 @@ from .control.boiler.dhw_policy import SECTION as DHW_BOILER_SECTION
 from .control.boiler.warmup_policy import SECTION as WARMUP_SECTION
 from .control.gentle_policy import ENTITY_FIELDS as GENTLE_FIELDS
 from .control.gentle_policy import SECTION as GENTLE_SECTION
+from .control.realfeel import SECTION as REALFEEL_SECTION
 from .control.sensor_watch import SECTION as SENSOR_WATCH_SECTION
 from .dhw.cutoff_policy import ENTITY_FIELDS as CUTOFF_FIELDS
 from .dhw.cutoff_policy import SECTION as CUTOFF_SECTION
@@ -103,6 +104,7 @@ SECTION_FIELDS = {
     # The meters are a list of their own; see update_source_references.
     "energy": ("billing_meter",),
     AWAY_SECTION: ("people", "work_zones"),
+    REALFEEL_SECTION: ("sensor",),
     # A persisted DHW transaction follows its actuator by registry id instead.
     DHW_SECTION: DHW_FIELDS,
     CUTOFF_SECTION: (*CUTOFF_FIELDS, "cloud_entity"),

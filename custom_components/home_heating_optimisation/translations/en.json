@@ -91,6 +91,7 @@
           "warmup_boost": "Warm-up flow boost",
           "preheat": "Planned morning pre-heat",
           "away": "Away setback",
+          "realfeel": "RealFeel boost",
           "dhw_boiler": "Boiler during hot water charges",
           "gentle": "Gentle heating"
         }
@@ -456,6 +457,18 @@
           "deep_after_minutes": "Minutes out before the deeper setback",
           "deep_k": "Deeper setback (\u00b0C)",
           "resume_minutes": "Minutes after someone leaves work before the setback returns"
+        }
+      },
+      "realfeel": {
+        "title": "RealFeel boost",
+        "description": "Makes rooms a little warmer on raw, windy days. While the weather service's \"feels like\" temperature is below the outdoor temperature, a room applies more of its comfort correction: so many percentage points for each degree, set for each room with its Control RealFeel points number (0 is off). The difference is averaged over an hour, and it never lowers a target. Nothing is added when the sensor has not been heard for 3 hours.",
+        "data": {
+          "sensor": "\"Feels like\" temperature sensor (empty: off)",
+          "max_points": "Most percentage points to add"
+        },
+        "data_description": {
+          "sensor": "Choose the one for the shade if there are two: sun on the windows is already allowed for.",
+          "max_points": "Reached at 6 degrees of difference with 5 points per degree. A room never applies more than its whole correction."
         }
       },
       "gentle": {

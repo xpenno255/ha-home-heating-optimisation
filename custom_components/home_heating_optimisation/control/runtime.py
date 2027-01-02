@@ -31,6 +31,7 @@ from .comfort.coordinator import AIR_QUIET, OTCoordinator
 from .comfort.hub import OTHubData
 from .cycle_watch import CycleWatch
 from .gentle_watch import GentleWatch
+from .realfeel import RealFeelTracker, realfeel_config
 from .sensor_watch import stale_limit
 from .spread import CALLING_DEMAND, Spread, SpreadInputs, SpreadRoom
 from .store import ControlStore
@@ -92,6 +93,7 @@ class Controls:
         self.hub = None
         self.boiler = None
         self.away = None
+        self.realfeel = None
         self.spread = Spread()
         self.cycle_watch = CycleWatch(hass, self.journal_event)
         self.gentle = GentleWatch(hass, self)
@@ -199,6 +201,12 @@ class Controls:
             lambda: away_config(self.heating.config),
             visitor=self._visitor_live,
         )
+        self._realfeel_store = await self.store("realfeel")
+        self.realfeel = RealFeelTracker(
+            self._realfeel_store,
+            lambda: realfeel_config(self.heating.config),
+            self.reading,
+        )
         boiler_spec = self.config["boiler"]
         boiler_config = dict(boiler_spec["config"])
         dhw = dhw_config(self.heating.config)
@@ -256,6 +264,7 @@ class Controls:
                 preheat_push_hint=lambda rid=room_id: self.preheat_push(rid),
                 overdrive_settings=lambda: warmup_config(self.heating.config),
                 away_setback=self.away_setback,
+                realfeel_hint=self.realfeel_gap,
                 spread_hint=lambda now, rid=room_id: self.spread_lift(rid, now),
                 cycle_hint=self.cycle_watch.estimate,
                 gentle_hint=lambda rid=room_id: self.gentle.room_target(rid),
@@ -289,6 +298,21 @@ class Controls:
         if away is None:
             return 0.0, "off"
         return away.step(now), away.status
+
+    def realfeel_gap(self, now, outdoor):
+        """``(K that "feels like" is below outdoor, most points)``, for the rooms."""
+        tracker = self.realfeel
+        if tracker is None:
+            return None, 0
+        if tracker.step(now, outdoor):
+            self.hass.async_create_task(self._save_realfeel(), "hho_realfeel_save")
+        return tracker.gap, realfeel_config(self.heating.config)["max_points"]
+
+    async def _save_realfeel(self):
+        try:
+            await self._realfeel_store.async_save()
+        except Exception:  # noqa: BLE001 - the next sample tries again
+            _LOGGER.debug("Could not save the RealFeel samples", exc_info=True)
 
     def reading(self, entity_id):
         """A source as every controller reads it (see ``Telemetry.get``), or None."""
@@ -906,6 +930,7 @@ class Controls:
             "optimum": self.optimum_report(),
             "warmup_boost": self.warmup_boost_report(),
             "away": self.away.report() if self.away else None,
+            "realfeel": self.realfeel.report() if self.realfeel else None,
             "system_mode": self.system_mode.report(),
             "spread": self.spread_report(),
             "circulation": self.cycle_watch.report(),

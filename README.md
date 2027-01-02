@@ -51,6 +51,7 @@ Under **Settings → Devices & services → Home Heating Optimisation → Config
 | Warm-up flow boost | [Hotter flow](docs/control-configuration.md#warm-up-flow-boost) while many rooms call, catch-up, overdrive, and spreading heat over open radiators |
 | Planned morning pre-heat | [Starts each room early](docs/control-configuration.md#planned-morning-pre-heat) so it is warm at its scheduled time |
 | Away setback | [Lowers the targets](docs/room-control.md#away-setback) while everyone is out |
+| RealFeel boost | [A little warmer](docs/room-control.md#realfeel-boost) on raw, windy days |
 | Gentle heating | Long low burns and even radiators, with normal control behind it. [Off by default](docs/gentle-heating.md) |
 | Boiler during hot water charges | Two aids for [long hot water charges](docs/control-configuration.md#boiler-during-hot-water-charges) |
 
